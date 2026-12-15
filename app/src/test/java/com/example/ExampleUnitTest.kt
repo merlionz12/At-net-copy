@@ -44,10 +44,43 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun payloadFormatter_expandsUaProxyAndServerTcpPort() {
+        val server = ServerProfile(
+            id = "srv_2",
+            name = "SG WS",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            serverType = "WS Server",
+            host = "sg.example.com",
+            port = 110,
+            tcpPort = 8080,
+        )
+        val tweak = TweakProfile(
+            id = "twk_2",
+            name = "WS Tweak",
+            networkTag = "Cloudfront",
+            tunnelType = "Http/Ws Proxy",
+            serverNeed = "Cloudfront",
+            useDefaultProxy = true,
+            remoteProxyPort = 80,
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.HTTP_PAYLOAD,
+            customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf]X-Proxy: [proxy][crlf]User-Agent: [ua][crlf][crlf]",
+        )
+
+        val rendered = String(PayloadFormatter.formatPayloadSegments(tweak.customPayload, server, tweak).single())
+        assertTrue(rendered.contains("Host: sg.example.com\r\n"))
+        assertTrue(rendered.contains("X-Proxy: sg.example.com:80\r\n"))
+        assertTrue(rendered.contains("User-Agent: Mozilla/5.0"))
+        assertFalse(rendered.contains("[ua]"))
+        assertFalse(rendered.contains("[proxy]"))
+    }
+
+    @Test
     fun protocolEnum_containsAllFiveProtocols() {
         assertEquals(5, ProtocolType.entries.size)
         assertEquals("UDP Hysteria", ProtocolType.HYSTERIA2.badgeLabel)
-        assertEquals("V2Ray / Xray", ProtocolType.V2RAY.badgeLabel)
+        assertEquals("V2ray", ProtocolType.V2RAY.badgeLabel)
     }
 
     @Test

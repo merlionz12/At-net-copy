@@ -370,6 +370,43 @@ object XrayCoreBridge {
         }.getOrDefault(false)
     }
 
+    fun measureDelay(url: String = "https://www.gstatic.com/generate_204"): Long? {
+        return runCatching {
+            val controller = controllerInstance ?: return null
+            val ms = controller.javaClass.getMethod("measureDelay", String::class.java)
+                .invoke(controller, url) as? Long ?: -1L
+            ms.takeIf { it > 0L }
+        }.getOrNull()
+    }
+
+    fun measureOutboundDelay(
+        context: Context,
+        configJson: String,
+        url: String = "https://www.gstatic.com/generate_204",
+    ): Long? {
+        return runCatching {
+            ensureGeoAssets(context)
+            hasInitialized = true
+            val libV2rayClass = Class.forName("libv2ray.Libv2ray")
+            libV2rayClass.getMethod("initCoreEnv", String::class.java, String::class.java)
+                .invoke(null, context.filesDir.absolutePath, "")
+            val ms = libV2rayClass.getMethod(
+                "measureOutboundDelay",
+                String::class.java,
+                String::class.java,
+            ).invoke(null, configJson, url) as? Long ?: -1L
+            ms.takeIf { it > 0L }
+        }.getOrNull()
+    }
+
+    fun queryTrafficStats(): String {
+        return runCatching {
+            val controller = controllerInstance ?: return ""
+            controller.javaClass.getMethod("queryAllOutboundTrafficStats")
+                .invoke(controller)?.toString().orEmpty()
+        }.getOrDefault("")
+    }
+
     fun stop() {
         runCatching {
             val controller = controllerInstance ?: return

@@ -240,8 +240,12 @@ class ConfigRepository(private val context: Context) {
             .put("isAutoSelect", s.isAutoSelect)
             .put("isCustom", s.isCustom)
             .put("protocol", s.protocol.name)
+            .put("serverType", s.serverType)
             .put("host", s.host)
             .put("port", s.port)
+            .put("tcpPort", s.tcpPort)
+            .put("udpPort", s.udpPort)
+            .put("sslPort", s.sslPort)
             .put("username", s.username)
             .put("password", s.password)
             .put("ovpnRawContent", s.ovpnRawContent)
@@ -265,6 +269,7 @@ class ConfigRepository(private val context: Context) {
             val proto = runCatching {
                 ProtocolType.valueOf(o.optString("protocol", ProtocolType.HYSTERIA2.name))
             }.getOrDefault(ProtocolType.HYSTERIA2)
+            val basePort = o.optInt("port", proto.defaultPort)
             list += ServerProfile(
                 id = o.optString("id"),
                 name = o.optString("name"),
@@ -272,8 +277,12 @@ class ConfigRepository(private val context: Context) {
                 isAutoSelect = o.optBoolean("isAutoSelect", false),
                 isCustom = o.optBoolean("isCustom", false),
                 protocol = proto,
+                serverType = o.optString("serverType", "WS Server"),
                 host = o.optString("host"),
-                port = o.optInt("port", proto.defaultPort),
+                port = basePort,
+                tcpPort = o.optInt("tcpPort", basePort),
+                udpPort = o.optInt("udpPort", 53),
+                sslPort = o.optInt("sslPort", 443),
                 username = o.optString("username"),
                 password = o.optString("password"),
                 ovpnRawContent = o.optString("ovpnRawContent"),
@@ -298,6 +307,11 @@ class ConfigRepository(private val context: Context) {
             .put("id", t.id)
             .put("name", t.name)
             .put("networkTag", t.networkTag)
+            .put("tweakInfo", t.tweakInfo)
+            .put("tunnelType", t.tunnelType)
+            .put("serverNeed", t.serverNeed)
+            .put("useDefaultProxy", t.useDefaultProxy)
+            .put("targetProtocol", t.targetProtocol?.name ?: "")
             .put(
                 "supportedProtocols",
                 JSONArray().apply { t.supportedProtocols.forEach { put(it.name) } },
@@ -326,16 +340,24 @@ class ConfigRepository(private val context: Context) {
             val mode = runCatching {
                 SetupMode.valueOf(o.optString("setupMode", SetupMode.DIRECT.name))
             }.getOrDefault(SetupMode.DIRECT)
+            val targetProto = o.optString("targetProtocol", "")
+                .takeIf { it.isNotBlank() }
+                ?.let { runCatching { ProtocolType.valueOf(it) }.getOrNull() }
             list += TweakProfile(
                 id = o.optString("id"),
                 name = o.optString("name"),
                 networkTag = o.optString("networkTag", "Universal"),
+                tweakInfo = o.optString("tweakInfo"),
+                tunnelType = o.optString("tunnelType", "Http/Ws Proxy"),
+                serverNeed = o.optString("serverNeed", "Normal Server"),
+                useDefaultProxy = o.optBoolean("useDefaultProxy", false),
+                targetProtocol = targetProto,
                 supportedProtocols = protos,
                 isCustom = o.optBoolean("isCustom", false),
                 setupMode = mode,
                 customPayload = o.optString("customPayload"),
                 remoteProxyHost = o.optString("remoteProxyHost"),
-                remoteProxyPort = o.optInt("remoteProxyPort", 8080),
+                remoteProxyPort = o.optInt("remoteProxyPort", 80),
                 sniHost = o.optString("sniHost"),
                 wsPath = o.optString("wsPath", "/"),
                 wsHost = o.optString("wsHost"),

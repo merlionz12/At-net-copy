@@ -87,6 +87,20 @@ object V2RayJsonConverter {
             }
         }
 
+        val isXhttpNeed = tweak.serverNeed.equals("XHTTP", ignoreCase = true)
+        val isCdnWsNeed = tweak.serverNeed.equals("Cloudfront", ignoreCase = true) ||
+            tweak.serverNeed.equals("Alibaba", ignoreCase = true) ||
+            tweak.serverNeed.equals("CF Worker", ignoreCase = true) ||
+            tweak.serverNeed.equals("GCP", ignoreCase = true) ||
+            tweak.serverNeed.equals("Fastly", ignoreCase = true) ||
+            tweak.tunnelType.contains("WS", ignoreCase = true)
+
+        if (isXhttpNeed) {
+            streamSettings.put("network", "xhttp")
+        } else if (isCdnWsNeed && streamSettings.optString("network", "tcp") == "tcp") {
+            streamSettings.put("network", "ws")
+        }
+
         val network = streamSettings.optString("network", "tcp").lowercase()
         if (network == "ws") {
             val wsSettings = streamSettings.optJSONObject("wsSettings") ?: JSONObject().also {
@@ -101,6 +115,17 @@ object V2RayJsonConverter {
                 val headers = wsSettings.optJSONObject("headers") ?: JSONObject()
                 headers.put("Host", overrideWsHost)
                 wsSettings.put("headers", headers)
+            }
+        } else if (network == "xhttp" || network == "splithttp") {
+            val xhttpSettings = streamSettings.optJSONObject("xhttpSettings") ?: JSONObject().also {
+                streamSettings.put("xhttpSettings", it)
+            }
+            xhttpSettings.put("path", overrideWsPath.ifEmpty { "/" })
+            if (overrideWsHost.isNotEmpty()) {
+                xhttpSettings.put("host", overrideWsHost)
+            }
+            if (!xhttpSettings.has("mode")) {
+                xhttpSettings.put("mode", "auto")
             }
         } else if (network == "http" || network == "h2") {
             val httpSettings = streamSettings.optJSONObject("httpSettings") ?: JSONObject().also {
@@ -157,6 +182,20 @@ object V2RayJsonConverter {
             }
             socks.put("sniffing", sniffing)
         }
+
+        // Enable Xray Core outbound traffic stats so queryAllOutboundTrafficStats() reports real counters
+        if (!root.has("stats")) {
+            root.put("stats", JSONObject())
+        }
+        root.put(
+            "policy",
+            JSONObject().put(
+                "system",
+                JSONObject()
+                    .put("statsOutboundUplink", true)
+                    .put("statsOutboundDownlink", true),
+            ),
+        )
 
         // Inject real DNS block so Xray resolves web & Telegram domains cleanly
         root.put(
@@ -433,6 +472,15 @@ object V2RayJsonConverter {
                     .put("serviceName", serviceName.ifEmpty { path.trimStart('/') })
                     .put("multiMode", false)
                 stream.put("grpcSettings", grpcSettings)
+            }
+            "xhttp", "splithttp" -> {
+                val xhttpSettings = JSONObject()
+                    .put("path", path.ifEmpty { "/" })
+                    .put("mode", "auto")
+                if (host.isNotEmpty()) {
+                    xhttpSettings.put("host", host)
+                }
+                stream.put("xhttpSettings", xhttpSettings)
             }
             "http", "h2" -> {
                 val httpSettings = JSONObject()

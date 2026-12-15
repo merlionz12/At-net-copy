@@ -5,22 +5,43 @@ enum class ProtocolType(
     val badgeLabel: String,
     val defaultPort: Int,
 ) {
-    OPENVPN("OpenVPN", "OpenVPN", 1194),
-    SSH("SSH Tunnel", "SSH / SSL", 22),
-    DNSTT("DNSTT SlowDNS", "DNSTT", 53),
+    OPENVPN("OpenVPN", "OVPN", 110),
+    SSH("SSH Tunnel", "SSH", 22),
+    DNSTT("DNSTT SlowDNS", "Slow DNS", 53),
     HYSTERIA2("UDP Hysteria 2", "UDP Hysteria", 443),
-    V2RAY("V2Ray / Xray", "V2Ray / Xray", 443),
+    V2RAY("V2Ray / Xray", "V2ray", 443),
 }
 
 enum class SetupMode(val displayName: String) {
     DIRECT("Direct"),
-    HTTP_PAYLOAD("HTTP Payload"),
-    SSL_SNI("SSL / TLS SNI"),
+    HTTP_PAYLOAD("Http/Ws Proxy"),
+    SSL_SNI("SSL Direct"),
     SSL_PAYLOAD("SSL + Payload"),
     DNSTT_UDP("DNSTT UDP"),
     DNSTT_DOH("DNSTT DoH"),
-    HYSTERIA_OBFS("Hysteria 2 Obfs"),
-    V2RAY_SNI_OVERRIDE("V2Ray SNI Override"),
+    HYSTERIA_OBFS("UDP Hysteria"),
+    V2RAY_SNI_OVERRIDE("V2ray"),
+}
+
+enum class ServerNeedType(val displayName: String) {
+    NORMAL("Normal Server"),
+    WS_SERVER("WS Server"),
+    CLOUDFRONT("Cloudfront"),
+    ALIBABA("Alibaba"),
+    CF_WORKER("CF Worker"),
+    GCP("GCP"),
+    FASTLY("Fastly"),
+    XHTTP("XHTTP"),
+}
+
+enum class TunnelType(val displayName: String, val setupMode: SetupMode) {
+    HTTP_WS_PROXY("Http/Ws Proxy", SetupMode.HTTP_PAYLOAD),
+    SSL_DIRECT("SSL Direct", SetupMode.SSL_SNI),
+    SSL_PAYLOAD("SSL + Payload", SetupMode.SSL_PAYLOAD),
+    SSL_PAYLOAD_WS("SSL + Payload + WS", SetupMode.SSL_PAYLOAD),
+    UDP_HYSTERIA("UDP Hysteria", SetupMode.HYSTERIA_OBFS),
+    V2RAY("V2ray", SetupMode.V2RAY_SNI_OVERRIDE),
+    SLOW_DNS("Slow DNS", SetupMode.DNSTT_UDP),
 }
 
 data class ServerProfile(
@@ -30,9 +51,13 @@ data class ServerProfile(
     val isAutoSelect: Boolean = false,
     val isCustom: Boolean = false,
     val protocol: ProtocolType,
+    val serverType: String = "WS Server",
     // Common fields
     val host: String,
     val port: Int,
+    val tcpPort: Int = port,
+    val udpPort: Int = 53,
+    val sslPort: Int = 443,
     val username: String = "",
     val password: String = "",
     // OpenVPN
@@ -57,12 +82,17 @@ data class TweakProfile(
     val id: String,
     val name: String,
     val networkTag: String,
+    val tweakInfo: String = "",
+    val tunnelType: String = "Http/Ws Proxy",
+    val serverNeed: String = "Normal Server",
+    val useDefaultProxy: Boolean = false,
+    val targetProtocol: ProtocolType? = null,
     val supportedProtocols: List<ProtocolType>,
     val isCustom: Boolean = false,
     val setupMode: SetupMode = SetupMode.DIRECT,
     val customPayload: String = "",
     val remoteProxyHost: String = "",
-    val remoteProxyPort: Int = 8080,
+    val remoteProxyPort: Int = 80,
     val sniHost: String = "",
     val wsPath: String = "/",
     val wsHost: String = "",

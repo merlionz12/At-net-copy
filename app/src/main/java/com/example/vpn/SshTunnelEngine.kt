@@ -47,29 +47,32 @@ class SshTunnelEngine(
         stop()
 
         val jsch = JSch()
-        val connectHost = if (
-            tweak.setupMode == SetupMode.HTTP_PAYLOAD &&
-            tweak.remoteProxyHost.isNotBlank()
-        ) {
+        val isSslMode = tweak.setupMode == SetupMode.SSL_SNI || tweak.setupMode == SetupMode.SSL_PAYLOAD
+        val serverEffectivePort = when {
+            isSslMode && server.sslPort > 0 -> server.sslPort
+            server.tcpPort > 0 -> server.tcpPort
+            else -> server.port
+        }
+        val usesProxy = (tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
+            (tweak.useDefaultProxy || tweak.remoteProxyHost.isNotBlank())
+
+        val connectHost = if (usesProxy && !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
             tweak.remoteProxyHost
         } else {
             server.host
         }
-        val connectPort = if (
-            tweak.setupMode == SetupMode.HTTP_PAYLOAD &&
-            tweak.remoteProxyHost.isNotBlank()
-        ) {
+        val connectPort = if (usesProxy && tweak.remoteProxyPort > 0) {
             tweak.remoteProxyPort
         } else {
-            server.port
+            serverEffectivePort
         }
 
-        onLog(LogLevel.PROTOCOL, "SSH2 connecting to $connectHost:$connectPort (${tweak.setupMode.displayName})")
+        onLog(LogLevel.PROTOCOL, "SSH2 connecting to $connectHost:$connectPort (${tweak.tunnelType})")
 
         val sshSession = jsch.getSession(
             server.username.ifBlank { "root" },
             server.host,
-            server.port,
+            serverEffectivePort,
         )
         sshSession.setPassword(server.password)
         sshSession.setConfig(

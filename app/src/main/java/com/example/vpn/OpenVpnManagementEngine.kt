@@ -224,11 +224,12 @@ class OpenVpnManagementEngine(
             }
 
             "PROXY" -> {
-                if (tweak.setupMode == SetupMode.HTTP_PAYLOAD &&
-                    tweak.remoteProxyHost.isNotBlank() &&
+                val proxyHost = if (tweak.useDefaultProxy) server.host else tweak.remoteProxyHost
+                if ((tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
+                    proxyHost.isNotBlank() &&
                     tweak.remoteProxyPort > 0
                 ) {
-                    sendCommand("proxy HTTP ${tweak.remoteProxyHost} ${tweak.remoteProxyPort}\n")
+                    sendCommand("proxy HTTP $proxyHost ${tweak.remoteProxyPort}\n")
                 } else {
                     sendCommand("proxy NONE\n")
                 }
@@ -490,21 +491,24 @@ class OpenVpnManagementEngine(
             if (base.isNotBlank()) {
                 lines += base
             } else {
+                val isSsl = tweak.setupMode == SetupMode.SSL_SNI || tweak.setupMode == SetupMode.SSL_PAYLOAD
+                val effectivePort = if (isSsl && server.sslPort > 0) server.sslPort else server.tcpPort.takeIf { it > 0 } ?: server.port
                 lines += "client"
                 lines += "dev tun"
-                lines += "proto udp"
-                lines += "remote ${server.host} ${server.port}"
+                lines += if (isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD) "proto tcp-client" else "proto udp"
+                lines += "remote ${server.host} $effectivePort"
                 lines += "resolv-retry infinite"
                 lines += "nobind"
                 lines += "persist-key"
                 lines += "persist-tun"
             }
-            if (tweak.setupMode == SetupMode.HTTP_PAYLOAD &&
-                tweak.remoteProxyHost.isNotBlank() &&
+            val proxyHost = if (tweak.useDefaultProxy) server.host else tweak.remoteProxyHost
+            if ((tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
+                proxyHost.isNotBlank() &&
                 tweak.remoteProxyPort > 0 &&
                 !base.contains("http-proxy", ignoreCase = true)
             ) {
-                lines += "http-proxy ${tweak.remoteProxyHost} ${tweak.remoteProxyPort}"
+                lines += "http-proxy $proxyHost ${tweak.remoteProxyPort}"
             }
             if (server.username.isNotBlank() && !base.contains("auth-user-pass", ignoreCase = true)) {
                 lines += "auth-user-pass"

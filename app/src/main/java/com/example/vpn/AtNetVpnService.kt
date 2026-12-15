@@ -258,7 +258,11 @@ class AtNetVpnService : VpnService() {
             forwarder.start()
         }
 
-        val ping = PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
+        val ping = if (resolvedServer.protocol == ProtocolType.V2RAY) {
+            XrayCoreBridge.measureDelay() ?: PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
+        } else {
+            PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
+        }
         VpnRuntimeState.updateTelemetry {
             it.copy(
                 status = ConnectionStatus.CONNECTED,
@@ -332,8 +336,12 @@ class AtNetVpnService : VpnService() {
         tweak: TweakProfile,
     ): ServerProfile {
         val candidates = servers.filter { !it.isAutoSelect }
-        val compatible = candidates.filter { it.protocol in tweak.supportedProtocols }
-            .ifEmpty { candidates }
+        val compatible = when {
+            tweak.targetProtocol != null ->
+                candidates.filter { it.protocol == tweak.targetProtocol }
+            else ->
+                candidates.filter { it.protocol in tweak.supportedProtocols }
+        }.ifEmpty { candidates }
         if (compatible.isEmpty()) return servers.first()
 
         VpnRuntimeState.log(LogLevel.INFO, "Auto Select probing ${compatible.size} server nodes...")
