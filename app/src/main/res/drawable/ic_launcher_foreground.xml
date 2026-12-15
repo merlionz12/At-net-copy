@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bold VPN Shield silhouette inside 66dp safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,23 L78,32.5 L78,52.5 C78,67.5 67.6,80.6 54,85 C40.4,80.6 30,67.5 30,52.5 L30,32.5 Z" />
+    <!-- Inner emerald lightning / tunnel bolt -->
+    <path
+        android:fillColor="#008C26"
+        android:pathData="M57,36 L43,56 L53,56 L50,72 L65,51 L55,51 Z" />
+</vector>

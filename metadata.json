@@ -1,0 +1,6 @@
+{
+  "name": "AT NET VPN",
+  "description": "Multi-protocol Android VPN client supporting OpenVPN, SSH, DNSTT, Hysteria 2, and V2Ray/Xray with payload tweaks and real TUN routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

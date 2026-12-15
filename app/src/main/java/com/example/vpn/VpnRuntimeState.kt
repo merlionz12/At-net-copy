@@ -1,0 +1,99 @@
+package com.example.vpn
+
+import com.example.data.model.ProtocolType
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class ConnectionStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    DISCONNECTING,
+    ERROR,
+}
+
+enum class LogLevel {
+    INFO,
+    PROTOCOL,
+    WARN,
+    ERROR,
+}
+
+data class VpnLogEntry(
+    val id: Long,
+    val timestamp: String,
+    val level: LogLevel,
+    val message: String,
+)
+
+data class BinaryValidationInfo(
+    val name: String,
+    val isValid: Boolean,
+    val sizeBytes: Long = 0L,
+    val detectedArch: String = "",
+    val detail: String = "",
+)
+
+data class NativeCapabilities(
+    val hasHevSocks5Tunnel: Boolean = false,
+    val hasXrayAar: Boolean = false,
+    val hasOpenVpn: Boolean = false,
+    val hasDnstt: Boolean = false,
+    val hasHysteria2: Boolean = false,
+    val xrayCoreVersion: String = "",
+    val validations: List<BinaryValidationInfo> = emptyList(),
+)
+
+data class VpnTelemetryState(
+    val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val activeProtocol: ProtocolType = ProtocolType.HYSTERIA2,
+    val activeServerName: String = "Auto Select Server",
+    val activeTweakName: String = "Wifi & Mobile DATA",
+    val tunnelIp: String = "10.245.240.101",
+    val publicIp: String = "Checking...",
+    val publicLocation: String = "",
+    val latencyMs: Long? = null,
+    val bytesUp: Long = 0L,
+    val bytesDown: Long = 0L,
+    val upSpeedBps: Long = 0L,
+    val downSpeedBps: Long = 0L,
+    val durationSeconds: Long = 0L,
+    val statusDetail: String = "Disconnected",
+    val nativeCapabilities: NativeCapabilities = NativeCapabilities(),
+)
+
+object VpnRuntimeState {
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private var logCounter = 0L
+
+    private val _telemetry = MutableStateFlow(VpnTelemetryState())
+    val telemetry: StateFlow<VpnTelemetryState> = _telemetry.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<VpnLogEntry>>(emptyList())
+    val logs: StateFlow<List<VpnLogEntry>> = _logs.asStateFlow()
+
+    fun updateTelemetry(transform: (VpnTelemetryState) -> VpnTelemetryState) {
+        _telemetry.update(transform)
+    }
+
+    fun log(level: LogLevel, message: String) {
+        val entry = VpnLogEntry(
+            id = ++logCounter,
+            timestamp = timeFormat.format(Date()),
+            level = level,
+            message = message,
+        )
+        _logs.update { current ->
+            (current + entry).takeLast(300)
+        }
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
+}

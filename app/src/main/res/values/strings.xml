@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">AT NET VPN</string>
+    <string name="vpn_service_label">AT NET VPN Tunnel</string>
+    <string name="vpn_notification_channel_name">VPN Connection Status</string>
+    <string name="vpn_notification_channel_desc">Shows active VPN tunnel status and live traffic statistics.</string>
+    <string name="fgs_special_use_desc">Maintains persistent encrypted VPN tunnel routing using Android VpnService.</string>
+</resources>

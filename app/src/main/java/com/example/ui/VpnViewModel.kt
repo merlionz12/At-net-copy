@@ -1,0 +1,491 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.converter.V2RayJsonConverter
+import com.example.data.model.ProtocolType
+import com.example.data.model.ServerProfile
+import com.example.data.model.TweakProfile
+import com.example.data.repository.AppPreferences
+import com.example.data.repository.ConfigRepository
+import com.example.data.repository.V2rayRoutingMode
+import com.example.vpn.AtNetVpnService
+import com.example.vpn.ConnectionStatus
+import com.example.vpn.HwidHelper
+import com.example.vpn.InterfaceIpInfo
+import com.example.vpn.IpHunterTool
+import com.example.vpn.LogLevel
+import com.example.vpn.NativeBinaryLocator
+import com.example.vpn.PublicIpChecker
+import com.example.vpn.ReachabilityResult
+import com.example.vpn.TetheringState
+import com.example.vpn.VpnLogEntry
+import com.example.vpn.VpnRuntimeState
+import com.example.vpn.VpnTelemetryState
+import com.example.vpn.VpnTetheringProxy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class InstalledAppItem(
+    val packageName: String,
+    val label: String,
+    val isExcluded: Boolean,
+)
+
+data class IpHunterSnapshot(
+    val interfaces: List<InterfaceIpInfo> = emptyList(),
+    val publicIp: String = "",
+    val matchedResult: String? = null,
+    val history: List<String> = emptyList(),
+    val isScanning: Boolean = false,
+)
+
+data class VpnDashboardUiState(
+    val servers: List<ServerProfile> = emptyList(),
+    val tweaks: List<TweakProfile> = emptyList(),
+    val preferences: AppPreferences = AppPreferences(),
+    val serverLatenciesMs: Map<String, Long?> = emptyMap(),
+    val isProbingLatencies: Boolean = false,
+    val isUpdatingConfig: Boolean = false,
+    val installedApps: List<InstalledAppItem> = emptyList(),
+    val ipHunter: IpHunterSnapshot = IpHunterSnapshot(),
+    val reachability: ReachabilityResult? = null,
+    val isCheckingReachability: Boolean = false,
+    val bannerMessage: String? = null,
+) {
+    val selectedServer: ServerProfile?
+        get() = servers.firstOrNull { it.id == preferences.selectedServerId } ?: servers.firstOrNull()
+
+    val selectedTweak: TweakProfile?
+        get() = tweaks.firstOrNull { it.id == preferences.selectedTweakId } ?: tweaks.firstOrNull()
+}
+
+class VpnViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository = ConfigRepository(application)
+
+    private val _uiState = MutableStateFlow(VpnDashboardUiState())
+    val uiState: StateFlow<VpnDashboardUiState> = _uiState.asStateFlow()
+
+    val telemetry: StateFlow<VpnTelemetryState> = VpnRuntimeState.telemetry
+    val logs: StateFlow<List<VpnLogEntry>> = VpnRuntimeState.logs
+    val tetheringState: StateFlow<TetheringState> = VpnTetheringProxy.state
+
+    init {
+        loadAll()
+        inspectNativeLibs()
+        refreshPublicIp()
+    }
+
+    private fun loadAll() {
+        viewModelScope.launch {
+            val servers = repository.loadServers()
+            val tweaks = repository.loadTweaks()
+            val prefs = repository.loadPreferences()
+            val selectedSrv = servers.firstOrNull { it.id == prefs.selectedServerId } ?: servers.first()
+            val selectedTwk = tweaks.firstOrNull { it.id == prefs.selectedTweakId } ?: tweaks.first()
+
+            _uiState.update {
+                it.copy(
+                    servers = servers,
+                    tweaks = tweaks,
+                    preferences = prefs,
+                )
+            }
+            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(
+                        activeProtocol = selectedSrv.protocol,
+                        activeServerName = selectedSrv.name,
+                        activeTweakName = selectedTwk.name,
+                    )
+                }
+            }
+        }
+    }
+
+    fun inspectNativeLibs() {
+        viewModelScope.launch {
+            val caps = withContext(Dispatchers.IO) {
+                NativeBinaryLocator.inspect(getApplication())
+            }
+            VpnRuntimeState.updateTelemetry { it.copy(nativeCapabilities = caps) }
+        }
+    }
+
+    fun refreshPublicIp() {
+        viewModelScope.launch {
+            VpnRuntimeState.updateTelemetry { it.copy(publicIp = "Checking...") }
+            val result = PublicIpChecker.fetchPublicIp()
+            VpnRuntimeState.updateTelemetry {
+                it.copy(
+                    publicIp = result?.ip ?: "Offline / Unavailable",
+                    publicLocation = result?.country.orEmpty(),
+                )
+            }
+        }
+    }
+
+    fun selectServer(server: ServerProfile) {
+        viewModelScope.launch {
+            val updated = _uiState.value.preferences.copy(selectedServerId = server.id)
+            repository.savePreferences(updated)
+            _uiState.update { it.copy(preferences = updated) }
+            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(
+                        activeProtocol = server.protocol,
+                        activeServerName = server.name,
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectTweak(tweak: TweakProfile) {
+        viewModelScope.launch {
+            val updated = _uiState.value.preferences.copy(selectedTweakId = tweak.id)
+            repository.savePreferences(updated)
+            _uiState.update { it.copy(preferences = updated) }
+            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(activeTweakName = tweak.name)
+                }
+            }
+        }
+    }
+
+    fun saveCustomServer(server: ServerProfile) {
+        viewModelScope.launch {
+            val list = repository.upsertServer(server.copy(isCustom = true))
+            val updatedPrefs = _uiState.value.preferences.copy(selectedServerId = server.id)
+            repository.savePreferences(updatedPrefs)
+            _uiState.update {
+                it.copy(
+                    servers = list,
+                    preferences = updatedPrefs,
+                    bannerMessage = "Saved '${server.name}'",
+                )
+            }
+            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(
+                        activeProtocol = server.protocol,
+                        activeServerName = server.name,
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteCustomServer(serverId: String) {
+        viewModelScope.launch {
+            val list = repository.deleteServer(serverId)
+            val fallbackId = if (_uiState.value.preferences.selectedServerId == serverId) {
+                ConfigRepository.AUTO_SERVER_ID
+            } else {
+                _uiState.value.preferences.selectedServerId
+            }
+            val prefs = _uiState.value.preferences.copy(selectedServerId = fallbackId)
+            repository.savePreferences(prefs)
+            _uiState.update { it.copy(servers = list, preferences = prefs) }
+        }
+    }
+
+    fun saveCustomTweak(tweak: TweakProfile) {
+        viewModelScope.launch {
+            val list = repository.upsertTweak(tweak.copy(isCustom = true))
+            val prefs = _uiState.value.preferences.copy(selectedTweakId = tweak.id)
+            repository.savePreferences(prefs)
+            _uiState.update {
+                it.copy(
+                    tweaks = list,
+                    preferences = prefs,
+                    bannerMessage = "Saved tweak '${tweak.name}'",
+                )
+            }
+        }
+    }
+
+    fun deleteCustomTweak(tweakId: String) {
+        viewModelScope.launch {
+            val list = repository.deleteTweak(tweakId)
+            val fallbackId = if (_uiState.value.preferences.selectedTweakId == tweakId) {
+                ConfigRepository.DEFAULT_TWEAK_ID
+            } else {
+                _uiState.value.preferences.selectedTweakId
+            }
+            val prefs = _uiState.value.preferences.copy(selectedTweakId = fallbackId)
+            repository.savePreferences(prefs)
+            _uiState.update { it.copy(tweaks = list, preferences = prefs) }
+        }
+    }
+
+    fun extendSessionTwoHours() {
+        viewModelScope.launch {
+            val current = repository.loadPreferences()
+            val added = current.remainingMillis + 7_200_000L
+            val updated = current.copy(remainingMillis = added)
+            repository.savePreferences(updated)
+            _uiState.update {
+                it.copy(
+                    preferences = updated,
+                    bannerMessage = "Added +2 hours to VPN session timer",
+                )
+            }
+            VpnRuntimeState.log(LogLevel.INFO, "Session time extended by +2 hours")
+        }
+    }
+
+    fun updateConfigs() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUpdatingConfig = true) }
+            val (servers, tweaks) = repository.resetBuiltInDefaultsPreserveCustom()
+            val prefs = repository.loadPreferences()
+            repository.savePreferences(prefs)
+            _uiState.update {
+                it.copy(
+                    servers = servers,
+                    tweaks = tweaks,
+                    preferences = prefs,
+                    isUpdatingConfig = false,
+                    bannerMessage = "Configs synced (v${prefs.configVersion}) • ${servers.size} servers, ${tweaks.size} tweaks",
+                )
+            }
+            VpnRuntimeState.log(LogLevel.INFO, "Configuration bundle synced (v${prefs.configVersion})")
+            refreshPublicIp()
+        }
+    }
+
+    fun probeAllServerLatencies() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingLatencies = true) }
+            val results = mutableMapOf<String, Long?>()
+            for (srv in _uiState.value.servers) {
+                if (!srv.isAutoSelect && srv.host.isNotBlank()) {
+                    results[srv.id] = PublicIpChecker.measureTcpLatency(srv.host, srv.port, 1800)
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    serverLatenciesMs = results,
+                    isProbingLatencies = false,
+                )
+            }
+        }
+    }
+
+    fun updateDnsAndFlags(
+        primaryDns: String,
+        secondaryDns: String,
+        udpForwarding: Boolean,
+        wakeLock: Boolean,
+    ) {
+        viewModelScope.launch {
+            val updated = _uiState.value.preferences.copy(
+                customDnsPrimary = primaryDns.ifBlank { "1.1.1.1" },
+                customDnsSecondary = secondaryDns.ifBlank { "8.8.8.8" },
+                udpForwardingEnabled = udpForwarding,
+                wakeLockEnabled = wakeLock,
+            )
+            repository.savePreferences(updated)
+            _uiState.update {
+                it.copy(
+                    preferences = updated,
+                    bannerMessage = "Network & DNS settings updated",
+                )
+            }
+        }
+    }
+
+    fun loadInstalledApps() {
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            val excluded = _uiState.value.preferences.splitTunnelDisallowedPackages
+            val apps = withContext(Dispatchers.IO) {
+                val pm = context.packageManager
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getInstalledApplications(0)
+                }
+                list
+                    .filter { it.packageName != context.packageName }
+                    .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 }
+                    .map { info ->
+                        InstalledAppItem(
+                            packageName = info.packageName,
+                            label = pm.getApplicationLabel(info).toString(),
+                            isExcluded = info.packageName in excluded,
+                        )
+                    }
+                    .sortedBy { it.label.lowercase() }
+            }
+            _uiState.update { it.copy(installedApps = apps) }
+        }
+    }
+
+    fun toggleSplitTunnelApp(packageName: String) {
+        viewModelScope.launch {
+            val currentSet = _uiState.value.preferences.splitTunnelDisallowedPackages.toMutableSet()
+            if (!currentSet.add(packageName)) {
+                currentSet.remove(packageName)
+            }
+            val updatedPrefs = _uiState.value.preferences.copy(splitTunnelDisallowedPackages = currentSet)
+            repository.savePreferences(updatedPrefs)
+            val updatedApps = _uiState.value.installedApps.map {
+                if (it.packageName == packageName) it.copy(isExcluded = packageName in currentSet) else it
+            }
+            _uiState.update {
+                it.copy(
+                    preferences = updatedPrefs,
+                    installedApps = updatedApps,
+                )
+            }
+        }
+    }
+
+    fun previewXrayJson(rawUri: String): Result<String> {
+        return runCatching {
+            val baseJson = V2RayJsonConverter.convertUriToJson(rawUri)
+            val tweak = _uiState.value.selectedTweak
+            if (tweak != null) V2RayJsonConverter.applyTweakToXrayJson(baseJson, tweak) else baseJson
+        }
+    }
+
+    fun startVpnService() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, AtNetVpnService::class.java).apply {
+            action = AtNetVpnService.ACTION_CONNECT
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ctx.startForegroundService(intent)
+        } else {
+            ctx.startService(intent)
+        }
+    }
+
+    fun stopVpnService() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, AtNetVpnService::class.java).apply {
+            action = AtNetVpnService.ACTION_DISCONNECT
+        }
+        ctx.startService(intent)
+    }
+
+    fun clearLogs() = VpnRuntimeState.clearLogs()
+
+    fun updateV2raySettings(
+        localPort: Int,
+        muxEnabled: Boolean,
+        muxConcurrency: Int,
+        sniffingEnabled: Boolean,
+        allowInsecure: Boolean,
+        routingMode: V2rayRoutingMode,
+        domainStrategy: String,
+    ) {
+        viewModelScope.launch {
+            val updated = _uiState.value.preferences.copy(
+                v2rayLocalSocksPort = localPort.coerceIn(1025, 65530),
+                v2rayMuxEnabled = muxEnabled,
+                v2rayMuxConcurrency = muxConcurrency.coerceIn(1, 128),
+                v2raySniffingEnabled = sniffingEnabled,
+                v2rayAllowInsecure = allowInsecure,
+                v2rayRoutingMode = routingMode,
+                v2rayDomainStrategy = domainStrategy.ifBlank { "IPIfNonMatch" },
+            )
+            repository.savePreferences(updated)
+            _uiState.update {
+                it.copy(
+                    preferences = updated,
+                    bannerMessage = "V2Ray / Xray settings saved",
+                )
+            }
+        }
+    }
+
+    fun scanIpHunter(prefixesCsv: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(ipHunter = it.ipHunter.copy(isScanning = true)) }
+            val ifaces = withContext(Dispatchers.IO) { IpHunterTool.scanLocalInterfaces() }
+            val pub = PublicIpChecker.fetchPublicIp()?.ip.orEmpty()
+            val match = IpHunterTool.findMatchingPrefix(ifaces, pub, prefixesCsv)
+            val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            val summary = if (match != null) {
+                "[$stamp] MATCHED: $match"
+            } else {
+                val firstIface = ifaces.firstOrNull()?.let { "${it.ipAddress} (${it.interfaceName})" } ?: "No LAN/Cell IP"
+                "[$stamp] No match for '$prefixesCsv' • Current: $firstIface"
+            }
+            _uiState.update { state ->
+                state.copy(
+                    ipHunter = IpHunterSnapshot(
+                        interfaces = ifaces,
+                        publicIp = pub.ifBlank { "Unavailable" },
+                        matchedResult = match,
+                        history = (listOf(summary) + state.ipHunter.history).take(25),
+                        isScanning = false,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun checkWebAndTelegram() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingReachability = true) }
+            val res = IpHunterTool.checkWebAndTelegramReachability()
+            _uiState.update {
+                it.copy(
+                    reachability = res,
+                    isCheckingReachability = false,
+                )
+            }
+        }
+    }
+
+    fun toggleTethering(enable: Boolean, httpPort: Int = 8088) {
+        if (enable) {
+            VpnTetheringProxy.start(httpPort)
+        } else {
+            VpnTetheringProxy.stop()
+        }
+    }
+
+    fun getDeviceHwid(): String = HwidHelper.getDeviceHwid(getApplication())
+
+    fun clearAllAppData() {
+        viewModelScope.launch {
+            stopVpnService()
+            VpnTetheringProxy.stop()
+            VpnRuntimeState.clearLogs()
+            val (servers, tweaks, prefs) = repository.clearAllAppData()
+            _uiState.update {
+                it.copy(
+                    servers = servers,
+                    tweaks = tweaks,
+                    preferences = prefs,
+                    serverLatenciesMs = emptyMap(),
+                    ipHunter = IpHunterSnapshot(),
+                    reachability = null,
+                    bannerMessage = "App data cleared & defaults restored",
+                )
+            }
+        }
+    }
+
+    fun dismissBanner() {
+        _uiState.update { it.copy(bannerMessage = null) }
+    }
+}
