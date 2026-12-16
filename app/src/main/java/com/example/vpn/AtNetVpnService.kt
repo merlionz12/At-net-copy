@@ -42,6 +42,7 @@ class AtNetVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var sshEngine: SshTunnelEngine? = null
     private var openVpnEngine: OpenVpnManagementEngine? = null
+    private var openVpnRelay: OpenVpnTransportRelay? = null
     private var tunForwarder: TunPacketForwarder? = null
     private var nativeTProxyActive: Boolean = false
     private var nativeProcess: Process? = null
@@ -153,6 +154,47 @@ class AtNetVpnService : VpnService() {
                 if (resolvedServer.ovpnRawContent.isBlank() && resolvedServer.host.isBlank()) {
                     throw IllegalArgumentException("OpenVPN profile (.ovpn) or server host is empty")
                 }
+                val relayPort: Int? = when (selectedTweak.setupMode) {
+                    SetupMode.HTTP_PAYLOAD,
+                    SetupMode.SSL_SNI,
+                    SetupMode.SSL_PAYLOAD,
+                    -> {
+                        val relay = OpenVpnTransportRelay(this, serviceScope) { level, msg ->
+                            VpnRuntimeState.log(level, msg)
+                        }
+                        openVpnRelay = relay
+                        relay.start(resolvedServer, selectedTweak)
+                    }
+                    SetupMode.DNSTT_UDP,
+                    SetupMode.DNSTT_DOH,
+                    -> {
+                        if (resolvedServer.nameserverDomain.isNotBlank() && resolvedServer.publicKey.isNotBlank()) {
+                            val dnsttBin = NativeBinaryLocator.findDnsttBinary(applicationContext)
+                                ?: throw IllegalStateException("libdnstt.so failed ELF/ABI validation")
+                            val dnsttPort = (prefs.v2rayLocalSocksPort.coerceIn(1025, 65520)) + 2
+                            val bugDns = selectedTweak.bugDns.trim()
+                            val transportFlag = when {
+                                bugDns.startsWith("https://", ignoreCase = true) -> listOf("-doh", bugDns)
+                                bugDns.isNotBlank() -> listOf("-udp", if (bugDns.contains(":")) bugDns else "$bugDns:53")
+                                selectedTweak.setupMode == SetupMode.DNSTT_DOH && resolvedServer.dohUrl.isNotBlank() ->
+                                    listOf("-doh", resolvedServer.dohUrl)
+                                else -> listOf("-udp", "${resolvedServer.dnsResolver.ifBlank { "8.8.8.8" }}:53")
+                            }
+                            launchNativeProcess(
+                                listOf(dnsttBin.absolutePath) +
+                                    transportFlag +
+                                    listOf("-pubkey", resolvedServer.publicKey, resolvedServer.nameserverDomain, "127.0.0.1:$dnsttPort"),
+                                "DNSTT-OVPN",
+                            )
+                            Thread.sleep(450L)
+                            dnsttPort
+                        } else {
+                            null
+                        }
+                    }
+                    else -> null
+                }
+
                 val engine = OpenVpnManagementEngine(
                     vpnService = this,
                     scope = serviceScope,
@@ -164,9 +206,14 @@ class AtNetVpnService : VpnService() {
                 )
                 openVpnEngine = engine
                 val assignedIp = withTimeout(25_000L) {
-                    engine.start(ovpnBin, resolvedServer, selectedTweak, prefs)
+                    engine.start(ovpnBin, resolvedServer, selectedTweak, prefs, localRelayPort = relayPort)
                 }
-                val ping = PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
+                val pingPort = if (selectedTweak.setupMode == SetupMode.SSL_SNI || selectedTweak.setupMode == SetupMode.SSL_PAYLOAD) {
+                    resolvedServer.sslPort
+                } else {
+                    resolvedServer.tcpPort.takeIf { it > 0 } ?: resolvedServer.port
+                }
+                val ping = PublicIpChecker.measureTcpLatency(resolvedServer.host, pingPort)
                 VpnRuntimeState.updateTelemetry {
                     it.copy(
                         status = ConnectionStatus.CONNECTED,
@@ -648,6 +695,8 @@ class AtNetVpnService : VpnService() {
         tunForwarder = null
         runCatching { openVpnEngine?.stop() }
         openVpnEngine = null
+        runCatching { openVpnRelay?.stop() }
+        openVpnRelay = null
         runCatching { sshEngine?.stop() }
         sshEngine = null
         runCatching { XrayCoreBridge.stop() }

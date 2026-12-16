@@ -224,23 +224,70 @@ object OpenVpnConfigNormalizer {
         }
     }
 
-    fun buildEffectiveOvpnConfig(server: ServerProfile, tweak: TweakProfile): String {
+    private val UNSUPPORTED_ANDROID_PREFIXES = setOf(
+        "ncp-disable",
+        "block-outside-dns",
+        "register-dns",
+        "route-method",
+        "opt-verify",
+        "no-replay",
+        "compat-names",
+        "daemon",
+        "mlock",
+        "user",
+        "group",
+        "up",
+        "down",
+        "plugin",
+        "script-security",
+        "syslog",
+        "log",
+        "log-append",
+        "status",
+    )
+
+    fun buildEffectiveOvpnConfig(
+        server: ServerProfile,
+        tweak: TweakProfile,
+        localRelayPort: Int? = null,
+    ): String {
         val isSsl = tweak.setupMode == SetupMode.SSL_SNI || tweak.setupMode == SetupMode.SSL_PAYLOAD
-        val effectivePort = if (isSsl && server.sslPort > 0) {
-            server.sslPort
-        } else {
-            server.tcpPort.takeIf { it > 0 } ?: server.port.takeIf { it > 0 } ?: 1194
-        }
-        val effectiveProto = if (isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD) "tcp-client" else "udp"
+        val usesRelay = localRelayPort != null && localRelayPort > 0
+        val usesHttpProxyRelay = usesRelay && tweak.setupMode == SetupMode.HTTP_PAYLOAD
+        val usesDirectLoopbackRelay = usesRelay && !usesHttpProxyRelay
 
         val normalizedRaw = normalizeConfigOrCert(server.ovpnRawContent)
+        val embeddedRemote = extractRemoteEndpoint(normalizedRaw)
+
+        val resolvedTargetHost = server.host.trim()
+            .takeIf { it.isNotBlank() && it.lowercase() !in PLACEHOLDER_HOSTS }
+            ?: embeddedRemote?.host.orEmpty().ifBlank { server.host.trim() }
+
+        val effectivePort = when {
+            isSsl && server.sslPort > 0 -> server.sslPort
+            server.tcpPort > 0 && server.tcpPort != 110 -> server.tcpPort
+            embeddedRemote?.port != null -> embeddedRemote.port
+            server.tcpPort > 0 -> server.tcpPort
+            server.port > 0 -> server.port
+            else -> 1194
+        }
+        val effectiveProto = if (usesRelay || isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD) {
+            "tcp-client"
+        } else {
+            embeddedRemote?.proto ?: "udp"
+        }
+
         val resultLines = mutableListOf<String>()
 
         if (normalizedRaw.isBlank()) {
             resultLines += "client"
             resultLines += "dev tun"
             resultLines += "proto $effectiveProto"
-            resultLines += "remote ${server.host} $effectivePort"
+            if (usesDirectLoopbackRelay) {
+                resultLines += "remote 127.0.0.1 $localRelayPort"
+            } else {
+                resultLines += "remote $resolvedTargetHost $effectivePort"
+            }
             resultLines += "resolv-retry infinite"
             resultLines += "nobind"
             resultLines += "persist-key"
@@ -255,40 +302,102 @@ object OpenVpnConfigNormalizer {
             if (!hasClient) resultLines += "client"
             if (!hasDev) resultLines += "dev tun"
             if (!hasProto) resultLines += "proto $effectiveProto"
-            if (!hasRemote && server.host.isNotBlank()) {
-                resultLines += "remote ${server.host} $effectivePort"
+            if (!hasRemote) {
+                if (usesDirectLoopbackRelay) {
+                    resultLines += "remote 127.0.0.1 $localRelayPort"
+                } else if (resolvedTargetHost.isNotBlank()) {
+                    resultLines += "remote $resolvedTargetHost $effectivePort"
+                }
                 resultLines += "resolv-retry infinite"
                 resultLines += "nobind"
                 resultLines += "persist-key"
                 resultLines += "persist-tun"
             }
 
+            var inBlock = false
+            var emittedLoopbackRemote = false
             for (line in normalizedRaw.lines()) {
                 val trimmed = line.trim()
-                if (trimmed.startsWith("remote ", ignoreCase = true) && server.host.isNotBlank()) {
-                    val parts = trimmed.split(Regex("\\s+")).toMutableList()
-                    if (parts.size >= 2) {
-                        val h = parts[1].lowercase()
-                        if (h in PLACEHOLDER_HOSTS) {
-                            parts[1] = server.host.trim()
-                        }
-                        if (parts.size >= 3 && (parts[2] == "[port]" || parts[2] == "{port}")) {
-                            parts[2] = effectivePort.toString()
-                        }
-                        resultLines += parts.joinToString(" ")
-                    } else {
-                        resultLines += line
-                    }
-                } else {
+                if (trimmed.isEmpty()) continue
+                if (trimmed.startsWith("<") && !trimmed.startsWith("</")) {
+                    inBlock = true
                     resultLines += line
+                    continue
                 }
+                if (trimmed.startsWith("</")) {
+                    inBlock = false
+                    resultLines += line
+                    continue
+                }
+                if (inBlock || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                    resultLines += line
+                    continue
+                }
+
+                val firstWord = trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().lowercase()
+                if (firstWord in UNSUPPORTED_ANDROID_PREFIXES) continue
+                if (firstWord == "setenv" && trimmed.contains("block-outside-dns", ignoreCase = true)) continue
+
+                // Normalize `auth-user-pass file.txt` -> `auth-user-pass` for management-query-passwords
+                if (firstWord == "auth-user-pass") {
+                    resultLines += "auth-user-pass"
+                    continue
+                }
+
+                if (usesRelay) {
+                    if (firstWord == "explicit-exit-notify" ||
+                        firstWord == "http-proxy" ||
+                        firstWord == "http-proxy-retry" ||
+                        firstWord == "http-proxy-option" ||
+                        firstWord == "socks-proxy" ||
+                        firstWord == "socks-proxy-retry"
+                    ) {
+                        continue
+                    }
+                    if (firstWord == "proto") {
+                        resultLines += "proto tcp-client"
+                        continue
+                    }
+                }
+
+                if (firstWord == "remote") {
+                    if (usesDirectLoopbackRelay) {
+                        if (!emittedLoopbackRemote) {
+                            resultLines += "remote 127.0.0.1 $localRelayPort"
+                            emittedLoopbackRemote = true
+                        }
+                        continue
+                    }
+                    if (resolvedTargetHost.isNotBlank()) {
+                        val parts = trimmed.split(Regex("\\s+")).toMutableList()
+                        if (parts.size >= 2) {
+                            val h = parts[1].lowercase()
+                            if (h in PLACEHOLDER_HOSTS) {
+                                parts[1] = resolvedTargetHost
+                            }
+                            if (parts.size >= 3 && (parts[2] == "[port]" || parts[2] == "{port}")) {
+                                parts[2] = effectivePort.toString()
+                            } else if (parts.size == 2) {
+                                parts.add(effectivePort.toString())
+                            }
+                            // Drop trailing UDP marker if switched to TCP relay
+                            if (usesRelay && parts.size >= 4 && parts[3].startsWith("udp", ignoreCase = true)) {
+                                parts[3] = "tcp-client"
+                            }
+                            resultLines += parts.joinToString(" ")
+                            continue
+                        }
+                    }
+                }
+
+                resultLines += line
             }
         }
 
         val combinedSoFar = resultLines.joinToString("\n")
 
-        // OpenVPN 2.6 compatibility: if `cipher <X>` (especially `cipher none`) is set without `data-ciphers`,
-        // explicitly register `<X>` in `data-ciphers` and `data-ciphers-fallback` so OpenVPN 2.6 doesn't reject it.
+        // OpenVPN 2.6/2.7 compatibility: if `cipher <X>` (especially `cipher none`) is set without `data-ciphers`,
+        // explicitly register `<X>` in `data-ciphers` and `data-ciphers-fallback` so OpenVPN doesn't reject it.
         val cipherMatch = Regex("(?im)^cipher\\s+([A-Za-z0-9-]+)").find(combinedSoFar)
         val hasDataCiphers = Regex("(?im)^(?:data-ciphers|ncp-ciphers)\\s+").containsMatchIn(combinedSoFar)
         if (cipherMatch != null && !hasDataCiphers) {
@@ -308,13 +417,18 @@ object OpenVpnConfigNormalizer {
             resultLines += "data-ciphers-fallback $cipherName"
         }
 
-        val proxyHost = if (tweak.useDefaultProxy) server.host else tweak.remoteProxyHost
-        if ((tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
-            proxyHost.isNotBlank() &&
-            tweak.remoteProxyPort > 0 &&
-            !combinedSoFar.contains("http-proxy", ignoreCase = true)
+        if (usesHttpProxyRelay) {
+            resultLines += "http-proxy 127.0.0.1 $localRelayPort"
+        } else if (!usesRelay &&
+            (tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD)
         ) {
-            resultLines += "http-proxy $proxyHost ${tweak.remoteProxyPort}"
+            val proxyHost = if (tweak.useDefaultProxy) resolvedTargetHost else tweak.remoteProxyHost
+            if (proxyHost.isNotBlank() &&
+                tweak.remoteProxyPort > 0 &&
+                !combinedSoFar.contains("http-proxy", ignoreCase = true)
+            ) {
+                resultLines += "http-proxy $proxyHost ${tweak.remoteProxyPort}"
+            }
         }
 
         if (server.username.isNotBlank() && !combinedSoFar.contains("auth-user-pass", ignoreCase = true)) {

@@ -53,10 +53,12 @@ class OpenVpnManagementEngine(
     private val ipv4Routes = mutableListOf<Pair<String, Int>>()
     private val ipv6Routes = mutableListOf<Pair<String, Int>>()
     private var localIpv4: String? = null
+    private var localIpv4Prefix: Int = 32
     private var localIpv6: String? = null
     private var mtu: Int = 1500
     private var waitingHoldRelease = false
     private var lastHoldReleaseMs = 0L
+    private var activeRelayPort: Int? = null
 
     private val tunReady = CompletableDeferred<Result<String>>()
 
@@ -65,12 +67,14 @@ class OpenVpnManagementEngine(
         server: ServerProfile,
         tweak: TweakProfile,
         prefs: AppPreferences,
+        localRelayPort: Int? = null,
     ): String {
+        activeRelayPort = localRelayPort
         val mgmtSocketFile = File(vpnService.cacheDir, "mgmtsocket")
         runCatching { if (mgmtSocketFile.exists()) mgmtSocketFile.delete() }
 
         val ovpnFile = File(vpnService.filesDir, "active_profile.ovpn")
-        ovpnFile.writeText(buildEffectiveOvpnConfig(server, tweak))
+        ovpnFile.writeText(buildEffectiveOvpnConfig(server, tweak, localRelayPort))
 
         val boundLocal = LocalSocket()
         var tries = 8
@@ -225,14 +229,19 @@ class OpenVpnManagementEngine(
             }
 
             "PROXY" -> {
-                val proxyHost = if (tweak.useDefaultProxy) server.host else tweak.remoteProxyHost
-                if ((tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
-                    proxyHost.isNotBlank() &&
-                    tweak.remoteProxyPort > 0
-                ) {
-                    sendCommand("proxy HTTP $proxyHost ${tweak.remoteProxyPort}\n")
+                val relay = activeRelayPort
+                if (relay != null && relay > 0 && tweak.setupMode == SetupMode.HTTP_PAYLOAD) {
+                    sendCommand("proxy HTTP 127.0.0.1 $relay\n")
                 } else {
-                    sendCommand("proxy NONE\n")
+                    val proxyHost = if (tweak.useDefaultProxy) server.host else tweak.remoteProxyHost
+                    if ((tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
+                        proxyHost.isNotBlank() &&
+                        tweak.remoteProxyPort > 0
+                    ) {
+                        sendCommand("proxy HTTP $proxyHost ${tweak.remoteProxyPort}\n")
+                    } else {
+                        sendCommand("proxy NONE\n")
+                    }
                 }
             }
 
@@ -251,6 +260,12 @@ class OpenVpnManagementEngine(
                 val parts = arg.split(",", limit = 3)
                 val stateName = parts.getOrNull(1).orEmpty()
                 val detail = parts.getOrNull(2).orEmpty().trim(',')
+                if (stateName == "WAIT" || stateName == "RECONNECTING") {
+                    dnsServers.clear()
+                    searchDomains.clear()
+                    ipv4Routes.clear()
+                    ipv6Routes.clear()
+                }
                 if (stateName.isNotBlank()) {
                     onLog(LogLevel.PROTOCOL, "OpenVPN state: $stateName ${if (detail.isNotBlank()) "($detail)" else ""}")
                 }
@@ -267,6 +282,14 @@ class OpenVpnManagementEngine(
                         else -> LogLevel.PROTOCOL
                     }
                     onLog(lvl, "OpenVPN: $msg")
+                    if (!tunReady.isCompleted && (
+                            msg.contains("Options error:", ignoreCase = true) ||
+                                msg.contains("AUTH_FAILED", ignoreCase = true) ||
+                                msg.contains("FATAL:", ignoreCase = true)
+                            )
+                    ) {
+                        tunReady.complete(Result.failure(IllegalStateException(msg)))
+                    }
                 }
             }
 
@@ -278,6 +301,11 @@ class OpenVpnManagementEngine(
         if (argument.startsWith("Auth-Token:") || argument.startsWith("Verification Failed")) {
             if (argument.startsWith("Verification Failed")) {
                 onLog(LogLevel.ERROR, "OpenVPN auth failed: $argument")
+                if (!tunReady.isCompleted) {
+                    tunReady.complete(
+                        Result.failure(IllegalStateException("OpenVPN authentication failed (check username/password)")),
+                    )
+                }
             }
             return
         }
@@ -328,6 +356,12 @@ class OpenVpnManagementEngine(
                 val p = extra.trim().split(Regex("\\s+"))
                 if (p.size >= 3) {
                     localIpv4 = p[0]
+                    val mode = p.getOrNull(3).orEmpty()
+                    localIpv4Prefix = if (mode.equals("subnet", ignoreCase = true) || p[1].startsWith("255.")) {
+                        netmaskToPrefixLength(p[1])
+                    } else {
+                        32
+                    }
                     mtu = p[2].toIntOrNull()?.coerceIn(1200, 1600) ?: 1500
                 }
             }
@@ -344,7 +378,8 @@ class OpenVpnManagementEngine(
                 val p = extra.trim().split(Regex("\\s+"))
                 if (p.size >= 2) {
                     val prefix = netmaskToPrefixLength(p[1])
-                    ipv4Routes += (p[0] to prefix)
+                    val maskedNet = maskIpv4Network(p[0], prefix)
+                    ipv4Routes += (maskedNet to prefix)
                 }
             }
             "ROUTE6" -> {
@@ -385,7 +420,7 @@ class OpenVpnManagementEngine(
             .setMtu(mtu)
 
         val ip4 = localIpv4 ?: "10.8.0.2"
-        builder.addAddress(ip4, 32)
+        builder.addAddress(ip4, localIpv4Prefix)
 
         localIpv6?.let { cidr ->
             val seg = cidr.split("/")
@@ -399,12 +434,12 @@ class OpenVpnManagementEngine(
         if (ipv4Routes.isEmpty()) {
             builder.addRoute("0.0.0.0", 0)
         } else {
-            ipv4Routes.forEach { (net, prefix) ->
+            ipv4Routes.distinct().forEach { (net, prefix) ->
                 runCatching { builder.addRoute(net, prefix) }
             }
         }
 
-        ipv6Routes.forEach { (net, prefix) ->
+        ipv6Routes.distinct().forEach { (net, prefix) ->
             runCatching { builder.addRoute(net, prefix) }
         }
 
@@ -486,8 +521,12 @@ class OpenVpnManagementEngine(
     }
 
     companion object {
-        fun buildEffectiveOvpnConfig(server: ServerProfile, tweak: TweakProfile): String =
-            OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak)
+        fun buildEffectiveOvpnConfig(
+            server: ServerProfile,
+            tweak: TweakProfile,
+            localRelayPort: Int? = null,
+        ): String =
+            OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak, localRelayPort)
 
         fun escapeOpenVpnToken(raw: String): String {
             val escaped = raw
@@ -495,6 +534,21 @@ class OpenVpnManagementEngine(
                 .replace("\"", "\\\"")
                 .replace("\n", "\\n")
             return "\"$escaped\""
+        }
+
+        fun maskIpv4Network(ip: String, prefix: Int): String {
+            return runCatching {
+                val addr = InetAddress.getByName(ip.trim())
+                if (addr !is Inet4Address) return ip.trim()
+                val bytes = addr.address
+                val ipInt = ((bytes[0].toInt() and 0xFF) shl 24) or
+                    ((bytes[1].toInt() and 0xFF) shl 16) or
+                    ((bytes[2].toInt() and 0xFF) shl 8) or
+                    (bytes[3].toInt() and 0xFF)
+                val mask = if (prefix <= 0) 0 else (-1 shl (32 - prefix.coerceIn(0, 32)))
+                val masked = ipInt and mask
+                "${(masked ushr 24) and 0xFF}.${(masked ushr 16) and 0xFF}.${(masked ushr 8) and 0xFF}.${masked and 0xFF}"
+            }.getOrDefault(ip.trim())
         }
 
         fun netmaskToPrefixLength(netmask: String): Int {

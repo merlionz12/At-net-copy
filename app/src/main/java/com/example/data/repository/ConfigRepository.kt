@@ -553,7 +553,7 @@ class ConfigRepository(private val context: Context) {
             id = "twk_dito_ssl_payload",
             name = "DITO — SSL + Split Payload",
             networkTag = "DITO",
-            supportedProtocols = listOf(ProtocolType.SSH, ProtocolType.V2RAY),
+            supportedProtocols = listOf(ProtocolType.SSH, ProtocolType.OPENVPN, ProtocolType.V2RAY),
             setupMode = SetupMode.SSL_PAYLOAD,
             customPayload = "CONNECT [host_port] [protocol][crlf][split]GET http://dito.ph/ HTTP/1.1[crlf]Host: dito.ph[crlf]Connection: Keep-Alive[crlf][crlf]",
             sniHost = "dito.ph",

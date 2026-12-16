@@ -249,4 +249,73 @@ class ExampleUnitTest {
         assertTrue(effective.contains("-----END CERTIFICATE-----\n</ca>"))
         assertTrue(effective.contains("auth-user-pass\n"))
     }
+
+    @Test
+    fun openVpnConfigNormalizer_rewritesUdpAndStripsIncompatibleDirectivesForHttpAndSslRelays() {
+        val udpDesktopProfile = """
+            client
+            dev tun
+            proto udp
+            remote 45.77.10.20 1194
+            explicit-exit-notify 1
+            ncp-disable
+            block-outside-dns
+            user nobody
+            group nogroup
+            auth-user-pass pass.txt
+            cipher AES-128-CBC
+        """.trimIndent()
+        val server = ServerProfile(
+            id = "ovpn_udp",
+            name = "UDP Profile",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            host = "45.77.10.20",
+            port = 1194,
+            tcpPort = 1194,
+            sslPort = 443,
+            ovpnRawContent = udpDesktopProfile,
+        )
+
+        val httpTweak = TweakProfile(
+            id = "twk_http",
+            name = "WS Proxy",
+            networkTag = "Globe",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.HTTP_PAYLOAD,
+            remoteProxyPort = 80,
+            customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]",
+        )
+        val httpConfig = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, httpTweak, localRelayPort = 41234)
+        assertTrue(httpConfig.contains("proto tcp-client\n"))
+        assertTrue(httpConfig.contains("remote 45.77.10.20 1194\n"))
+        assertTrue(httpConfig.contains("http-proxy 127.0.0.1 41234\n"))
+        assertTrue(httpConfig.contains("auth-user-pass\n"))
+        assertFalse(httpConfig.contains("pass.txt"))
+        assertFalse(httpConfig.contains("explicit-exit-notify"))
+        assertFalse(httpConfig.contains("ncp-disable"))
+        assertFalse(httpConfig.contains("block-outside-dns"))
+        assertFalse(httpConfig.contains("user nobody"))
+
+        val sslTweak = TweakProfile(
+            id = "twk_ssl",
+            name = "SSL SNI",
+            networkTag = "Smart",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.SSL_SNI,
+            sniHost = "v.whatsapp.net",
+        )
+        val sslConfig = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, sslTweak, localRelayPort = 45678)
+        assertTrue(sslConfig.contains("proto tcp-client\n"))
+        assertTrue(sslConfig.contains("remote 127.0.0.1 45678\n"))
+        assertFalse(sslConfig.contains("remote 45.77.10.20"))
+        assertFalse(sslConfig.contains("http-proxy"))
+
+        assertEquals(
+            "45.77.10.20" to 1194,
+            com.example.vpn.OpenVpnTransportRelay.parseConnectTarget("CONNECT 45.77.10.20:1194 HTTP/1.0\r\n\r\n"),
+        )
+        assertEquals(101, com.example.vpn.OpenVpnTransportRelay.parseHttpStatusCode("HTTP/1.1 101 Switching Protocols"))
+        assertEquals("10.8.0.0", com.example.vpn.OpenVpnManagementEngine.maskIpv4Network("10.8.0.5", 24))
+    }
 }

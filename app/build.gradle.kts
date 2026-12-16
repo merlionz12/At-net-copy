@@ -1,4 +1,7 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.net.HttpURLConnection
+import java.net.URI
+import java.util.zip.ZipFile
 
 plugins {
   alias(libs.plugins.android.application)
@@ -103,6 +106,66 @@ secrets {
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+
+fun ensureLibV2rayAarAndGojni(targetFile: File, jniLibsDir: File) {
+  if (!targetFile.exists() || targetFile.length() < 10_000_000L) {
+    targetFile.parentFile?.mkdirs()
+    val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+    var urlStr = "https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.12.11/libv2ray.aar"
+    var conn: HttpURLConnection? = null
+    try {
+      for (hop in 0 until 8) {
+        val c = URI(urlStr).toURL().openConnection() as HttpURLConnection
+        c.instanceFollowRedirects = false
+        c.connectTimeout = 20_000
+        c.readTimeout = 60_000
+        val code = c.responseCode
+        if (code in 300..399) {
+          val loc = c.getHeaderField("Location") ?: break
+          urlStr = URI(urlStr).resolve(loc).toString()
+          c.disconnect()
+        } else {
+          conn = c
+          break
+        }
+      }
+      val active = conn ?: error("Failed to resolve libv2ray.aar download URL")
+      if (active.responseCode !in 200..299) {
+        error("HTTP ${active.responseCode} downloading libv2ray.aar")
+      }
+      active.inputStream.use { inp ->
+        tmpFile.outputStream().use { out -> inp.copyTo(out) }
+      }
+      if (!tmpFile.renameTo(targetFile)) {
+        tmpFile.copyTo(targetFile, overwrite = true)
+        tmpFile.delete()
+      }
+    } finally {
+      conn?.disconnect()
+      if (tmpFile.exists()) tmpFile.delete()
+    }
+  }
+
+  val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+  val missingAbis = abis.filter { abi ->
+    val soFile = File(jniLibsDir, "$abi/libgojni.so")
+    !soFile.exists() || soFile.length() < 10_000_000L
+  }
+  if (missingAbis.isNotEmpty() && targetFile.exists()) {
+    ZipFile(targetFile).use { zip ->
+      for (abi in missingAbis) {
+        val entry = zip.getEntry("jni/$abi/libgojni.so") ?: continue
+        val outFile = File(jniLibsDir, "$abi/libgojni.so")
+        outFile.parentFile?.mkdirs()
+        zip.getInputStream(entry).use { inp ->
+          outFile.outputStream().use { out -> inp.copyTo(out) }
+        }
+      }
+    }
+  }
+}
+
+ensureLibV2rayAarAndGojni(file("libs/libv2ray.aar"), file("src/main/jniLibs"))
 
 dependencies {
   // Native Xray / V2Ray GoMobile AAR (libv2ray.aar from 2dust/AndroidLibXrayLite)
