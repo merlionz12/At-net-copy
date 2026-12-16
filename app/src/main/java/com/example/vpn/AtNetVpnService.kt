@@ -379,8 +379,17 @@ class AtNetVpnService : VpnService() {
             }
 
             ProtocolType.V2RAY -> {
-                if (!caps.hasXrayAar) {
-                    throw IllegalStateException("libv2ray.aar validation failed")
+                val xrayValidation = caps.validations.firstOrNull { it.name.contains("libv2ray") }
+                if (!caps.hasXrayAar && !XrayCoreBridge.isAvailable()) {
+                    throw IllegalStateException(
+                        "libv2ray.aar unavailable: ${xrayValidation?.detail ?: "class not found"}",
+                    )
+                }
+                if (!caps.hasXrayAar && xrayValidation != null) {
+                    VpnRuntimeState.log(
+                        LogLevel.WARN,
+                        "libv2ray.aar notice (${xrayValidation.detail}); attempting direct core init",
+                    )
                 }
                 val baseJson = when {
                     tweak.v2rayUseUri && tweak.v2rayUri.isNotBlank() ->
@@ -408,12 +417,15 @@ class AtNetVpnService : VpnService() {
                 val started = XrayCoreBridge.start(applicationContext, finalJson, tunFd = 0) { msg ->
                     VpnRuntimeState.log(LogLevel.PROTOCOL, msg)
                 }
+                if (!started) {
+                    throw IllegalStateException("XrayCoreBridge failed to start libv2ray.aar loop")
+                }
                 val liveVer = XrayCoreBridge.coreVersion().ifBlank { caps.xrayCoreVersion }
                 VpnRuntimeState.log(
                     LogLevel.PROTOCOL,
                     "libv2ray.aar ($liveVer) listening on :$socksPort (${finalJson.length}B config)",
                 )
-                if (started) socksPort else null
+                socksPort
             }
 
             ProtocolType.HYSTERIA2 -> {

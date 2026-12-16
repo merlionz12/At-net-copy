@@ -119,6 +119,8 @@ import com.example.ui.components.TweakSelectorSheet
 import com.example.ui.components.UpdateNotesDialog
 import com.example.ui.components.V2raySettingsDialog
 import com.example.ui.components.WorldMapBackdrop
+import com.example.ui.theme.DarkInkPrimary
+import com.example.ui.theme.DarkInkSecondary
 import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.EmeraldDeep
 import com.example.ui.theme.EmeraldPrimary
@@ -965,6 +967,9 @@ fun AtNetVpnDashboard(
                     }
                 },
                 containerColor = DarkDialogSurface,
+                titleContentColor = DarkInkPrimary,
+                textContentColor = DarkInkSecondary,
+                tonalElevation = 0.dp,
                 title = { Text("Adding Time") },
                 text = {
                     if (!isWatchingAd) {
@@ -1008,6 +1013,9 @@ fun AtNetVpnDashboard(
             AlertDialog(
                 onDismissRequest = { showTelegramDialog = false },
                 containerColor = DarkDialogSurface,
+                titleContentColor = DarkInkPrimary,
+                textContentColor = DarkInkSecondary,
+                tonalElevation = 0.dp,
                 title = { Text("AT NET VPN Community") },
                 text = {
                     Text(

@@ -72,6 +72,11 @@ android {
       // Required on Android 10-15+ so native .so executables (libdnstt.so, libhysteria.so,
       // libovpnexec.so, libhev-socks5-tunnel.so) are extracted to nativeLibraryDir with r-xr-xr-x.
       useLegacyPackaging = true
+      pickFirsts += listOf(
+        "lib/arm64-v8a/libgojni.so",
+        "lib/armeabi-v7a/libgojni.so",
+        "lib/x86_64/libgojni.so",
+      )
     }
     resources {
       excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF")

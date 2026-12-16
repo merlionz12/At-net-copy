@@ -76,6 +76,7 @@ import com.example.data.model.ServerProfile
 import com.example.data.model.TweakProfile
 import com.example.data.repository.AppPreferences
 import com.example.ui.InstalledAppItem
+import com.example.ui.theme.DarkInkPrimary
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
 import com.example.vpn.LogLevel
@@ -116,6 +117,8 @@ fun ServerSelectorSheet(
             onDismissRequest = onDismiss,
             sheetState = sheetState,
             containerColor = DarkDialogSurface,
+            contentColor = DarkInkPrimary,
+            tonalElevation = 0.dp,
         ) {
         Column(
             modifier = Modifier
@@ -357,6 +360,8 @@ fun TweakSelectorSheet(
             onDismissRequest = onDismiss,
             sheetState = sheetState,
             containerColor = DarkDialogSurface,
+            contentColor = DarkInkPrimary,
+            tonalElevation = 0.dp,
         ) {
         Column(
             modifier = Modifier
@@ -513,13 +518,17 @@ fun LogsAndDiagnosticsDialog(
             onDismissRequest = onDismiss,
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-                color = DarkDialogSurface,
-            ) {
+            EnsureTransparentDarkDialogWindow()
+            MyApplicationTheme(darkTheme = true) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding(),
+                    color = DarkDialogSurface,
+                    contentColor = DarkInkPrimary,
+                    tonalElevation = 0.dp,
+                ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
@@ -666,6 +675,7 @@ fun LogsAndDiagnosticsDialog(
                 }
             }
         }
+            }
     }
 }
 }
@@ -706,13 +716,17 @@ fun SettingsAndSplitTunnelDialog(
             onDismissRequest = onDismiss,
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-                color = DarkDialogSurface,
-            ) {
+            EnsureTransparentDarkDialogWindow()
+            MyApplicationTheme(darkTheme = true) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding(),
+                    color = DarkDialogSurface,
+                    contentColor = DarkInkPrimary,
+                    tonalElevation = 0.dp,
+                ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
@@ -826,6 +840,7 @@ fun SettingsAndSplitTunnelDialog(
                 }
             }
         }
+            }
     }
 }
 }

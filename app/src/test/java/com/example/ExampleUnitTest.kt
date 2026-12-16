@@ -134,6 +134,7 @@ class ExampleUnitTest {
             val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
             val libs = listOf(
                 "libhev-socks5-tunnel.so",
+                "libgojni.so",
                 "libdnstt.so",
                 "libhysteria.so",
                 "libopenvpn.so",

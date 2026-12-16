@@ -81,6 +81,8 @@ import com.example.data.model.ServerProfile
 import com.example.data.repository.AppPreferences
 import com.example.data.repository.V2rayRoutingMode
 import com.example.ui.IpHunterSnapshot
+import com.example.ui.theme.DarkInkPrimary
+import com.example.ui.theme.DarkInkSecondary
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
@@ -101,6 +103,9 @@ fun UpdateNotesDialog(
         AlertDialog(
             onDismissRequest = onDismiss,
             containerColor = DarkDialogSurface,
+            titleContentColor = DarkInkPrimary,
+            textContentColor = DarkInkSecondary,
+            tonalElevation = 0.dp,
             title = { Text("Update Notes • Build 1.4") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -639,6 +644,9 @@ fun TetheringDialog(
         AlertDialog(
             onDismissRequest = onDismiss,
             containerColor = DarkDialogSurface,
+            titleContentColor = DarkInkPrimary,
+            textContentColor = DarkInkSecondary,
+            tonalElevation = 0.dp,
             icon = { Icon(Icons.Rounded.WifiTethering, contentDescription = null, tint = EmeraldPrimary) },
         title = { Text("VPN Tethering (Hotspot Share)") },
         text = {
@@ -699,6 +707,9 @@ fun HwidDialog(
         AlertDialog(
             onDismissRequest = onDismiss,
             containerColor = DarkDialogSurface,
+            titleContentColor = DarkInkPrimary,
+            textContentColor = DarkInkSecondary,
+            tonalElevation = 0.dp,
             icon = { Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = EmeraldPrimary) },
         title = { Text("Device HWID") },
         text = {
@@ -760,6 +771,9 @@ fun ClearAppDataDialog(
         AlertDialog(
             onDismissRequest = onDismiss,
             containerColor = DarkDialogSurface,
+            titleContentColor = DarkInkPrimary,
+            textContentColor = DarkInkSecondary,
+            tonalElevation = 0.dp,
             icon = { Icon(Icons.Rounded.DeleteForever, contentDescription = null, tint = StatusDisconnectedRed) },
             title = { Text("Clear App Data?") },
             text = {

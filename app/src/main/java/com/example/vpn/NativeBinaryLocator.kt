@@ -3,8 +3,10 @@ package com.example.vpn
 import android.content.Context
 import android.os.Build
 import com.v2ray.ang.service.TProxyService
+import dalvik.system.BaseDexClassLoader
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.zip.ZipFile
 
 object NativeBinaryLocator {
 
@@ -63,7 +65,7 @@ object NativeBinaryLocator {
             },
         )
 
-        val (xrayValid, xrayVersion, xrayDetail) = validateXrayAar(
+        val (xrayValid, xrayVersion, xrayDetail, xraySize) = validateXrayAar(
             context = context,
             nativeDir = nativeDir,
             supportedAbis = supportedAbis,
@@ -71,7 +73,7 @@ object NativeBinaryLocator {
         val xrayInfo = BinaryValidationInfo(
             name = "libv2ray.aar (Xray)",
             isValid = xrayValid,
-            sizeBytes = File(nativeDir, "libgojni.so").takeIf { it.exists() }?.length() ?: 0L,
+            sizeBytes = xraySize,
             detectedArch = supportedAbis.firstOrNull().orEmpty(),
             detail = xrayDetail,
         )
@@ -222,22 +224,92 @@ object NativeBinaryLocator {
         )
     }
 
+    private data class XrayValidationResult(
+        val isValid: Boolean,
+        val version: String,
+        val detail: String,
+        val sizeBytes: Long,
+    )
+
     private fun validateXrayAar(
         context: Context,
         nativeDir: File,
         supportedAbis: List<String>,
-    ): Triple<Boolean, String, String> {
+    ): XrayValidationResult {
         return try {
             // Load class metadata without executing <clinit> so gojni does not hijack process stderr -> E/GoLog at UI startup.
             Class.forName(XRAY_CLASS, false, NativeBinaryLocator::class.java.classLoader)
-            val goJniInfo = validateElfBinary(
-                file = File(nativeDir, "libgojni.so"),
-                requiresExecutable = false,
-                supportedAbis = supportedAbis,
-            )
-            if (!goJniInfo.isValid) {
-                return Triple(false, "", "libgojni.so invalid: ${goJniInfo.detail}")
+            Class.forName("libv2ray.CoreController", false, NativeBinaryLocator::class.java.classLoader)
+
+            val directFile = File(nativeDir, "libgojni.so")
+            val mappedPath = (NativeBinaryLocator::class.java.classLoader as? BaseDexClassLoader)
+                ?.findLibrary("gojni")
+                ?.takeIf { it.isNotBlank() }
+
+            val candidateFile = when {
+                directFile.exists() -> directFile
+                mappedPath != null && !mappedPath.contains("!/") -> File(mappedPath)
+                else -> null
             }
+
+            val goJniArch: String
+            val goJniDetail: String
+            val goJniSize: Long
+
+            if (candidateFile != null) {
+                val info = validateElfBinary(
+                    file = candidateFile,
+                    requiresExecutable = false,
+                    supportedAbis = supportedAbis,
+                )
+                if (!info.isValid) {
+                    return XrayValidationResult(false, "", "libgojni.so invalid: ${info.detail}", info.sizeBytes)
+                }
+                goJniArch = info.detectedArch
+                goJniDetail = info.detail
+                goJniSize = info.sizeBytes
+            } else {
+                // Verify libgojni.so inside base APK or split APKs when native libraries are loaded directly from APK
+                val apkPaths = buildList {
+                    context.applicationInfo.sourceDir?.let(::add)
+                    context.applicationInfo.splitSourceDirs?.forEach(::add)
+                }.distinct()
+                var foundSize = 0L
+                var foundArch = ""
+                for (apkPath in apkPaths) {
+                    val apkFile = File(apkPath)
+                    if (!apkFile.exists()) continue
+                    runCatching {
+                        ZipFile(apkFile).use { zip ->
+                            for (abi in supportedAbis) {
+                                val entry = zip.getEntry("lib/$abi/libgojni.so") ?: continue
+                                val header = zip.getInputStream(entry).use { inp ->
+                                    ByteArray(4).also { buf -> inp.read(buf) }
+                                }
+                                if (header[0] == 0x7F.toByte() &&
+                                    header[1] == 'E'.code.toByte() &&
+                                    header[2] == 'L'.code.toByte() &&
+                                    header[3] == 'F'.code.toByte()
+                                ) {
+                                    foundSize = entry.size.coerceAtLeast(0L)
+                                    foundArch = abi
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (foundArch.isNotEmpty()) break
+                }
+
+                if (foundArch.isEmpty()) {
+                    val fallbackMsg = mappedPath ?: "Missing in ${nativeDir.absolutePath}"
+                    return XrayValidationResult(false, "", "libgojni.so not found ($fallbackMsg)", 0L)
+                }
+                goJniArch = foundArch
+                goJniSize = foundSize
+                goJniDetail = "ELF OK ($foundArch, ${foundSize / 1024L} KB • APK)"
+            }
+
             val geoAssets = runCatching { context.assets.list("")?.toSet().orEmpty() }.getOrDefault(emptySet())
             val hasGeo = "geoip.dat" in geoAssets && "geosite.dat" in geoAssets
             val geoNote = if (hasGeo) "geoip+geosite OK" else "geo assets missing"
@@ -248,10 +320,10 @@ object NativeBinaryLocator {
             } else {
                 ""
             }
-            val verLabel = liveVersion.ifBlank { "Xray-core (${goJniInfo.detectedArch})" }
-            Triple(true, verLabel, "${goJniInfo.detail} • $geoNote")
+            val verLabel = liveVersion.ifBlank { "Xray-core ($goJniArch)" }
+            XrayValidationResult(true, verLabel, "$goJniDetail • $geoNote", goJniSize)
         } catch (t: Throwable) {
-            Triple(false, "", "libv2ray.aar missing: ${t.message}")
+            XrayValidationResult(false, "", "libv2ray.aar missing: ${t.message}", 0L)
         }
     }
 
@@ -322,6 +394,7 @@ object XrayCoreBridge {
         return try {
             ensureGeoAssets(context)
             hasInitialized = true
+            go.Seq.setContext(context.applicationContext)
             libv2ray.Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
             val coreVer = runCatching { libv2ray.Libv2ray.checkVersionX() }.getOrDefault("Xray-core")
 
@@ -376,6 +449,7 @@ object XrayCoreBridge {
         runCatching {
             ensureGeoAssets(context)
             hasInitialized = true
+            go.Seq.setContext(context.applicationContext)
             libv2ray.Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
             libv2ray.Libv2ray.measureOutboundDelay(configJson, url).takeIf { it > 0L }
         }.getOrNull()

@@ -41,7 +41,12 @@ private val AtNetDarkColorScheme = darkColorScheme(
     onSurface = DarkInkPrimary,
     surfaceVariant = Color(0xFF1D2D23),
     onSurfaceVariant = DarkInkSecondary,
-    outline = Color(0xFF2D4D38),
+    surfaceContainerLowest = Color(0xFF090F0B),
+    surfaceContainerLow = Color(0xFF111914),
+    surfaceContainer = Color(0xFF161D18),
+    surfaceContainerHigh = Color(0xFF1B241E),
+    surfaceContainerHighest = Color(0xFF222E26),
+    outline = Color(0xFF334B3C),
     error = Color(0xFFFF6B6B),
 )
 

@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,19 +34,22 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -62,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.example.data.converter.V2RayJsonConverter
 import com.example.data.model.ProtocolType
 import com.example.data.model.ServerNeedType
@@ -70,12 +76,43 @@ import com.example.data.model.SetupMode
 import com.example.data.model.TunnelType
 import com.example.data.model.TweakProfile
 import com.example.data.model.V2rayNetworkType
+import com.example.ui.theme.DarkInkPrimary
+import com.example.ui.theme.DarkInkSecondary
+import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
 import java.util.UUID
 
-internal val DarkDialogSurface = Color(0xFF161D18)
-internal val DarkDialogBorder = Color(0xFF2B3A30)
+internal val DarkDialogSurface = Color(0xFF141B16)
+internal val DarkDialogBorder = Color(0xFF2D3F33)
+
+@Composable
+internal fun EnsureTransparentDarkDialogWindow() {
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.parent as? DialogWindowProvider)?.window
+        window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+    }
+}
+
+@Composable
+private fun darkOutlinedTextFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = DarkInkPrimary,
+    unfocusedTextColor = DarkInkPrimary,
+    disabledTextColor = DarkInkSecondary.copy(alpha = 0.6f),
+    focusedContainerColor = Color(0xFF1B241E),
+    unfocusedContainerColor = Color(0xFF1A231D),
+    disabledContainerColor = Color(0xFF121814),
+    cursorColor = EmeraldBright,
+    focusedBorderColor = EmeraldBright,
+    unfocusedBorderColor = Color(0xFF3A4E41),
+    disabledBorderColor = Color(0xFF28372D),
+    focusedLabelColor = EmeraldBright,
+    unfocusedLabelColor = DarkInkSecondary,
+    disabledLabelColor = DarkInkSecondary.copy(alpha = 0.6f),
+    focusedTrailingIconColor = DarkInkSecondary,
+    unfocusedTrailingIconColor = DarkInkSecondary,
+)
 
 private val SERVER_TYPES = listOf(
     "WS Server",
@@ -128,6 +165,7 @@ private fun <T> AtNetDropdownField(
             readOnly = true,
             label = { Text(label) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+            colors = darkOutlinedTextFieldColors(),
             singleLine = true,
             modifier = Modifier
                 .fillMaxWidth()
@@ -208,23 +246,28 @@ fun CustomServerEditorDialog(
     var v2rayJsonPreview by remember { mutableStateOf("") }
     var v2rayParseError by remember { mutableStateOf<String?>(null) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        MyApplicationTheme(darkTheme = true) {
-            Surface(
-                modifier = Modifier
-                    .widthIn(max = 460.dp)
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 24.dp)
-                    .navigationBarsPadding()
-                    .imePadding(),
-                shape = RoundedCornerShape(28.dp),
-                color = DarkDialogSurface,
-                border = BorderStroke(1.dp, DarkDialogBorder),
-                shadowElevation = 14.dp,
-            ) {
+    MyApplicationTheme(darkTheme = true) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            EnsureTransparentDarkDialogWindow()
+            MyApplicationTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalContentColor provides DarkInkPrimary) {
+                    Surface(
+                        modifier = Modifier
+                            .widthIn(max = 460.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 24.dp)
+                            .navigationBarsPadding()
+                            .imePadding(),
+                        shape = RoundedCornerShape(28.dp),
+                        color = DarkDialogSurface,
+                        contentColor = DarkInkPrimary,
+                        tonalElevation = 0.dp,
+                        border = BorderStroke(1.dp, DarkDialogBorder),
+                        shadowElevation = 14.dp,
+                    ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -630,6 +673,8 @@ fun CustomServerEditorDialog(
                     }
                 }
             }
+                }
+            }
         }
     }
 }
@@ -668,23 +713,28 @@ fun CustomTweakEditorDialog(
     // Slow DNS Tweak
     var bugDns by remember { mutableStateOf("") }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        MyApplicationTheme(darkTheme = true) {
-            Surface(
-                modifier = Modifier
-                    .widthIn(max = 460.dp)
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 24.dp)
-                    .navigationBarsPadding()
-                    .imePadding(),
-                shape = RoundedCornerShape(28.dp),
-                color = DarkDialogSurface,
-                border = BorderStroke(1.dp, DarkDialogBorder),
-                shadowElevation = 14.dp,
-            ) {
+    MyApplicationTheme(darkTheme = true) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            EnsureTransparentDarkDialogWindow()
+            MyApplicationTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalContentColor provides DarkInkPrimary) {
+                    Surface(
+                        modifier = Modifier
+                            .widthIn(max = 460.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 24.dp)
+                            .navigationBarsPadding()
+                            .imePadding(),
+                        shape = RoundedCornerShape(28.dp),
+                        color = DarkDialogSurface,
+                        contentColor = DarkInkPrimary,
+                        tonalElevation = 0.dp,
+                        border = BorderStroke(1.dp, DarkDialogBorder),
+                        shadowElevation = 14.dp,
+                    ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1069,6 +1119,8 @@ fun CustomTweakEditorDialog(
                             Text("OK", fontWeight = FontWeight.Bold)
                         }
                     }
+                }
+            }
                 }
             }
         }
