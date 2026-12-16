@@ -6,6 +6,7 @@ import android.net.LocalSocketAddress
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.system.Os
+import com.example.data.converter.OpenVpnConfigNormalizer
 import com.example.data.model.ServerProfile
 import com.example.data.model.SetupMode
 import com.example.data.model.TweakProfile
@@ -485,36 +486,8 @@ class OpenVpnManagementEngine(
     }
 
     companion object {
-        fun buildEffectiveOvpnConfig(server: ServerProfile, tweak: TweakProfile): String {
-            val base = server.ovpnRawContent.trim()
-            val lines = mutableListOf<String>()
-            if (base.isNotBlank()) {
-                lines += base
-            } else {
-                val isSsl = tweak.setupMode == SetupMode.SSL_SNI || tweak.setupMode == SetupMode.SSL_PAYLOAD
-                val effectivePort = if (isSsl && server.sslPort > 0) server.sslPort else server.tcpPort.takeIf { it > 0 } ?: server.port
-                lines += "client"
-                lines += "dev tun"
-                lines += if (isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD) "proto tcp-client" else "proto udp"
-                lines += "remote ${server.host} $effectivePort"
-                lines += "resolv-retry infinite"
-                lines += "nobind"
-                lines += "persist-key"
-                lines += "persist-tun"
-            }
-            val proxyHost = if (tweak.useDefaultProxy) server.host else tweak.remoteProxyHost
-            if ((tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
-                proxyHost.isNotBlank() &&
-                tweak.remoteProxyPort > 0 &&
-                !base.contains("http-proxy", ignoreCase = true)
-            ) {
-                lines += "http-proxy $proxyHost ${tweak.remoteProxyPort}"
-            }
-            if (server.username.isNotBlank() && !base.contains("auth-user-pass", ignoreCase = true)) {
-                lines += "auth-user-pass"
-            }
-            return lines.joinToString("\n") + "\n"
-        }
+        fun buildEffectiveOvpnConfig(server: ServerProfile, tweak: TweakProfile): String =
+            OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak)
 
         fun escapeOpenVpnToken(raw: String): String {
             val escaped = raw

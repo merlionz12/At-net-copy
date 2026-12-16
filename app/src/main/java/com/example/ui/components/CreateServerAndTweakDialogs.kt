@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import com.example.data.converter.OpenVpnConfigNormalizer
 import com.example.data.converter.V2RayJsonConverter
 import com.example.data.model.ProtocolType
 import com.example.data.model.ServerNeedType
@@ -220,7 +221,15 @@ fun CustomServerEditorDialog(
             runCatching {
                 context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
             }.getOrNull()?.let { content ->
-                ovpnRaw = content
+                val normalized = OpenVpnConfigNormalizer.normalizeConfigOrCert(content)
+                ovpnRaw = normalized
+                val remote = OpenVpnConfigNormalizer.extractRemoteEndpoint(normalized)
+                if (host.isBlank() && remote != null && remote.host.isNotBlank()) {
+                    host = remote.host
+                }
+                if (tcpPortText == "110" && remote?.port != null) {
+                    tcpPortText = remote.port.toString()
+                }
                 if (serverName.isBlank()) serverName = "Custom OpenVPN"
             }
         }
@@ -373,17 +382,41 @@ fun CustomServerEditorDialog(
                                     value = ovpnRaw,
                                     onValueChange = { ovpnRaw = it },
                                     label = { Text("Openvpn Certificate") },
+                                    placeholder = { Text("Paste .ovpn config, <ca>...</ca>, or PEM certificate") },
                                     trailingIcon = {
-                                        IconButton(onClick = { ovpnPicker.launch(arrayOf("*/*")) }) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.FileOpen,
-                                                contentDescription = "Import .ovpn file",
-                                            )
+                                        Row {
+                                            IconButton(onClick = {
+                                                val pasted = clipboard.getText()?.text.orEmpty()
+                                                if (pasted.isNotBlank()) {
+                                                    val normalized = OpenVpnConfigNormalizer.normalizeConfigOrCert(pasted)
+                                                    ovpnRaw = normalized
+                                                    val remote = OpenVpnConfigNormalizer.extractRemoteEndpoint(normalized)
+                                                    if (host.isBlank() && remote != null && remote.host.isNotBlank()) {
+                                                        host = remote.host
+                                                    }
+                                                    if (tcpPortText == "110" && remote?.port != null) {
+                                                        tcpPortText = remote.port.toString()
+                                                    }
+                                                }
+                                            }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ContentPaste,
+                                                    contentDescription = "Paste OpenVPN certificate",
+                                                )
+                                            }
+                                            IconButton(onClick = { ovpnPicker.launch(arrayOf("*/*")) }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.FileOpen,
+                                                    contentDescription = "Import .ovpn file",
+                                                )
+                                            }
                                         }
                                     },
-                                    minLines = 1,
-                                    maxLines = 4,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    minLines = 2,
+                                    maxLines = 5,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("ovpn_certificate_input"),
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     OutlinedTextField(
@@ -596,8 +629,19 @@ fun CustomServerEditorDialog(
                         TextButton(
                             modifier = Modifier.testTag("save_custom_server_button"),
                             onClick = {
+                                val normalizedOvpn = if (selectedProtocol == ProtocolType.OPENVPN && ovpnRaw.isNotBlank()) {
+                                    OpenVpnConfigNormalizer.normalizeConfigOrCert(ovpnRaw)
+                                } else {
+                                    ovpnRaw.trim()
+                                }
+                                val ovpnEndpoint = if (selectedProtocol == ProtocolType.OPENVPN && normalizedOvpn.isNotBlank()) {
+                                    OpenVpnConfigNormalizer.extractRemoteEndpoint(normalizedOvpn)
+                                } else {
+                                    null
+                                }
                                 val parsedHost = when {
                                     host.isNotBlank() -> host.trim()
+                                    ovpnEndpoint != null && ovpnEndpoint.host.isNotBlank() -> ovpnEndpoint.host
                                     selectedProtocol == ProtocolType.V2RAY && v2rayUri.isNotBlank() ->
                                         runCatching { Uri.parse(v2rayUri.trim()).host.orEmpty() }
                                             .getOrDefault("xray-node")
@@ -611,8 +655,10 @@ fun CustomServerEditorDialog(
                                     v2rayJsonPreview
                                 }
                                 val sshPort = sshPortText.toIntOrNull() ?: 22
-                                val tcp = when (selectedProtocol) {
-                                    ProtocolType.SSH, ProtocolType.DNSTT -> sshPort
+                                val tcp = when {
+                                    selectedProtocol == ProtocolType.SSH || selectedProtocol == ProtocolType.DNSTT -> sshPort
+                                    selectedProtocol == ProtocolType.OPENVPN && tcpPortText == "110" && ovpnEndpoint?.port != null ->
+                                        ovpnEndpoint.port
                                     else -> tcpPortText.toIntOrNull() ?: selectedProtocol.defaultPort
                                 }
                                 val udp = udpPortText.toIntOrNull() ?: 53
@@ -652,7 +698,7 @@ fun CustomServerEditorDialog(
                                         sslPort = ssl,
                                         username = effectiveUsername,
                                         password = effectivePassword,
-                                        ovpnRawContent = ovpnRaw,
+                                        ovpnRawContent = normalizedOvpn,
                                         dnsResolver = dnsResolver.trim(),
                                         dohUrl = dohUrl.trim(),
                                         nameserverDomain = nameserverDomain.trim(),

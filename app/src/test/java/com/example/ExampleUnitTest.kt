@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.converter.OpenVpnConfigNormalizer
 import com.example.data.converter.PayloadFormatter
 import com.example.data.model.ProtocolType
 import com.example.data.model.ServerProfile
@@ -156,5 +157,96 @@ class ExampleUnitTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun openVpnConfigNormalizer_parsesConcatenatedSingleLineAndBuildsValid26Config() {
+        val rawSingleLine = "clientdev tunproto tcpremote ServerIP 1194cipher noneauth none" +
+            "auth-user-passping-timer-remredirect-gateway def1setenv CLIENT_CERT 0verb 3" +
+            "<ca>-----BEGIN CERTIFICATE-----MIICMTCCAZqgAwIBAgIUAaQBApMS2dYBqYPcA3Pa7cjjw7cw" +
+            "DQYJKoZIhvcNAQELBQAwDzENMAsGA1UEAwwES29iWjAeFw0yMDA3MjIyMjIzMzNaFw0zMDA3MjAyMjIz" +
+            "MzNaMA8xDTALBgNVBAMMBEtvYlowgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGBAMF46UVi2O5pZpdd" +
+            "OPyzU2EyIrr8NrpXqs8BlYhUjxOcCrkMjFu2G9hk7QIZ4qO0GWVZpPhYk5qWk+LxCsryrSoe0a5HaqIy" +
+            "e8BFJmXV0k+O/3e6k06UGNii3gxBWQpF7r/2CyQLus9OSpQPYszByBvtkwiBAo/V98jdpm+EVu6tAgMB" +
+            "AAGjgYkwgYYwHQYDVR0OBBYEFGRJMm/+ZmLxV027kahdvSY+UaTSMEoGA1UdIwRDMEGAFGRJMm/+ZmLx" +
+            "V027kahdvSY+UaTSoROkETAPMQ0wCwYDVQQDDARLb2JaghQBpAECkxLZ1gGpg9wDc9rtyOPDtzAMBgNV" +
+            "HRMEBTADAQH/MAsGA1UdDwQEAwIBBjANBgkqhkiG9w0BAQsFAAOBgQC0f8wb5hyEOEEX64l8QCNpyd/W" +
+            "LjoeE5bE+xnIcKE+XpEoDRZwugLoyQdcHKa3aRHNqKpR7H696XJReo4+pocDeyj7rATbO5dZmSMNmMzb" +
+            "sjQeXux0XjwmZIHueDKMefDi0ZfiZmnU2njmTncyZKxv18Ikjws0Myc8PtAxy2qdcA==-----END CERTIFICATE-----</ca>"
+
+        val normalized = OpenVpnConfigNormalizer.normalizeConfigOrCert(rawSingleLine)
+        val lines = normalized.lines()
+        assertTrue(lines.contains("client"))
+        assertTrue(lines.contains("dev tun"))
+        assertTrue(lines.contains("proto tcp"))
+        assertTrue(lines.contains("remote ServerIP 1194"))
+        assertTrue(lines.contains("cipher none"))
+        assertTrue(lines.contains("auth none"))
+        assertTrue(lines.contains("auth-user-pass"))
+        assertTrue(lines.contains("ping-timer-rem"))
+        assertTrue(lines.contains("redirect-gateway def1"))
+        assertTrue(lines.contains("setenv CLIENT_CERT 0"))
+        assertTrue(lines.contains("verb 3"))
+        assertTrue(lines.contains("<ca>"))
+        assertTrue(lines.contains("-----BEGIN CERTIFICATE-----"))
+        assertTrue(lines.contains("-----END CERTIFICATE-----"))
+        assertTrue(lines.contains("</ca>"))
+
+        val server = ServerProfile(
+            id = "ovpn_1",
+            name = "SG OVPN",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            host = "103.55.10.20",
+            port = 1194,
+            tcpPort = 1194,
+            ovpnRawContent = rawSingleLine,
+        )
+        val tweak = TweakProfile(
+            id = "twk_direct",
+            name = "Direct",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.DIRECT,
+        )
+        val effective = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak)
+        assertTrue(effective.contains("remote 103.55.10.20 1194"))
+        assertFalse(effective.contains("ServerIP"))
+        assertTrue(effective.contains("data-ciphers none:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"))
+        assertTrue(effective.contains("data-ciphers-fallback none"))
+    }
+
+    @Test
+    fun openVpnConfigNormalizer_wrapsBarePemAndInjectsClientDirectives() {
+        val barePem = "-----BEGIN CERTIFICATE-----MIICMTCCAZqgAwIBAgIUAaQBApMS2dYBqYPcA3Pa7cjjw7cw" +
+            "DQYJKoZIhvcNAQELBQAwDzENMAsGA1UEAwwES29iWg==-----END CERTIFICATE-----"
+        val server = ServerProfile(
+            id = "ovpn_bare",
+            name = "Bare CA",
+            countryCode = "US",
+            protocol = ProtocolType.OPENVPN,
+            host = "vpn.example.org",
+            port = 443,
+            tcpPort = 443,
+            sslPort = 443,
+            username = "u1",
+            password = "p1",
+            ovpnRawContent = barePem,
+        )
+        val tweak = TweakProfile(
+            id = "twk_ssl",
+            name = "SSL",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.SSL_SNI,
+        )
+        val effective = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak)
+        assertTrue(effective.contains("client\n"))
+        assertTrue(effective.contains("dev tun\n"))
+        assertTrue(effective.contains("proto tcp-client\n"))
+        assertTrue(effective.contains("remote vpn.example.org 443\n"))
+        assertTrue(effective.contains("<ca>\n-----BEGIN CERTIFICATE-----\n"))
+        assertTrue(effective.contains("-----END CERTIFICATE-----\n</ca>"))
+        assertTrue(effective.contains("auth-user-pass\n"))
     }
 }
