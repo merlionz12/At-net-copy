@@ -43,6 +43,7 @@ class SshTunnelEngine(
         server: ServerProfile,
         tweak: TweakProfile,
         localSocksPort: Int = 10808,
+        overrideConnectTarget: Pair<String, Int>? = null,
     ) {
         stop()
 
@@ -53,25 +54,34 @@ class SshTunnelEngine(
             server.tcpPort > 0 -> server.tcpPort
             else -> server.port
         }
-        val usesProxy = (tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) &&
-            (tweak.useDefaultProxy || tweak.remoteProxyHost.isNotBlank())
+        val isWsProxyTweak = tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
+            (tweak.tunnelType.contains("WS", ignoreCase = true) &&
+                (tweak.useDefaultProxy || tweak.remoteProxyHost.isNotBlank()))
 
-        val connectHost = if (usesProxy && !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
-            tweak.remoteProxyHost
+        val connectHost: String
+        val connectPort: Int
+        if (overrideConnectTarget != null) {
+            connectHost = overrideConnectTarget.first
+            connectPort = overrideConnectTarget.second
         } else {
-            server.host
-        }
-        val connectPort = if (usesProxy && tweak.remoteProxyPort > 0) {
-            tweak.remoteProxyPort
-        } else {
-            serverEffectivePort
+            val usesProxy = isWsProxyTweak && (tweak.useDefaultProxy || tweak.remoteProxyHost.isNotBlank())
+            connectHost = if (usesProxy && !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
+                tweak.remoteProxyHost
+            } else {
+                server.host
+            }
+            connectPort = if (usesProxy && tweak.remoteProxyPort > 0) {
+                tweak.remoteProxyPort
+            } else {
+                serverEffectivePort
+            }
         }
 
         onLog(LogLevel.PROTOCOL, "SSH2 connecting to $connectHost:$connectPort (${tweak.tunnelType})")
 
         val sshSession = jsch.getSession(
             server.username.ifBlank { "root" },
-            server.host,
+            server.host.ifBlank { connectHost },
             serverEffectivePort,
         )
         sshSession.setPassword(server.password)
@@ -98,7 +108,7 @@ class SshTunnelEngine(
 
         sshSession.connect(15_000)
         session = sshSession
-        onLog(LogLevel.INFO, "SSH2 authenticated as ${sshSession.userName}@${server.host}")
+        onLog(LogLevel.INFO, "SSH2 authenticated as ${sshSession.userName}@${server.host.ifBlank { connectHost }}")
 
         startLocalSocksProxy(sshSession, localSocksPort)
     }
@@ -115,6 +125,11 @@ class SshTunnelEngine(
         rawSocket.soTimeout = 15_000
         rawSocket.connect(InetSocketAddress(targetHost, targetPort), 12_000)
 
+        val resolvedSni = tweak.sniHost
+            .trim()
+            .replace("[host]", server.host)
+            .ifBlank { server.host }
+
         return when (tweak.setupMode) {
             SetupMode.DIRECT -> rawSocket
 
@@ -124,7 +139,7 @@ class SshTunnelEngine(
             }
 
             SetupMode.SSL_SNI -> {
-                wrapWithSniTls(rawSocket, targetHost, targetPort, tweak.sniHost.ifBlank { server.host })
+                wrapWithSniTls(rawSocket, targetHost, targetPort, resolvedSni)
             }
 
             SetupMode.SSL_PAYLOAD -> {
@@ -132,7 +147,7 @@ class SshTunnelEngine(
                     rawSocket,
                     targetHost,
                     targetPort,
-                    tweak.sniHost.ifBlank { server.host },
+                    resolvedSni,
                 )
                 injectPayload(sslSocket, server, tweak)
                 sslSocket

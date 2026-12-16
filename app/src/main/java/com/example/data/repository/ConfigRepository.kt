@@ -324,6 +324,13 @@ class ConfigRepository(private val context: Context) {
             .put("sniHost", t.sniHost)
             .put("wsPath", t.wsPath)
             .put("wsHost", t.wsHost)
+            .put("v2rayUseUri", t.v2rayUseUri)
+            .put("v2rayUri", t.v2rayUri)
+            .put("v2rayNetwork", t.v2rayNetwork)
+            .put("v2rayTlsEnabled", t.v2rayTlsEnabled)
+            .put("v2rayAddress", t.v2rayAddress)
+            .put("v2rayPort", t.v2rayPort)
+            .put("bugDns", t.bugDns)
 
     private fun parseTweaksJson(raw: String): List<TweakProfile> {
         val arr = JSONArray(raw)
@@ -361,6 +368,13 @@ class ConfigRepository(private val context: Context) {
                 sniHost = o.optString("sniHost"),
                 wsPath = o.optString("wsPath", "/"),
                 wsHost = o.optString("wsHost"),
+                v2rayUseUri = o.optBoolean("v2rayUseUri", false),
+                v2rayUri = o.optString("v2rayUri"),
+                v2rayNetwork = o.optString("v2rayNetwork", "Websocket"),
+                v2rayTlsEnabled = o.optBoolean("v2rayTlsEnabled", true),
+                v2rayAddress = o.optString("v2rayAddress", "[host]"),
+                v2rayPort = o.optInt("v2rayPort", 443),
+                bugDns = o.optString("bugDns"),
             )
         }
         return list

@@ -65,6 +65,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -106,6 +107,7 @@ import com.example.ui.components.AtNetEmblem
 import com.example.ui.components.ClearAppDataDialog
 import com.example.ui.components.CustomServerEditorDialog
 import com.example.ui.components.CustomTweakEditorDialog
+import com.example.ui.components.DarkDialogSurface
 import com.example.ui.components.HwidDialog
 import com.example.ui.components.IpHunterDialog
 import com.example.ui.components.LogsAndDiagnosticsDialog
@@ -122,12 +124,14 @@ import com.example.ui.theme.EmeraldDeep
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.EmeraldSoftContainer
 import com.example.ui.theme.JetBrainsMono
+import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StatusConnectedGreen
 import com.example.ui.theme.StatusConnectingAmber
 import com.example.ui.theme.StatusDisconnectedRed
 import com.example.vpn.ConnectionStatus
 import com.example.vpn.VpnLogEntry
 import com.example.vpn.VpnTelemetryState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -163,6 +167,7 @@ fun AtNetVpnDashboard(
     var showTetheringDialog by remember { mutableStateOf(false) }
     var showHwidDialog by remember { mutableStateOf(false) }
     var showClearDataDialog by remember { mutableStateOf(false) }
+    var showAddingTimeDialog by remember { mutableStateOf(false) }
     var showPublicIpInsteadOfTunnel by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.bannerMessage) {
@@ -707,7 +712,7 @@ fun AtNetVpnDashboard(
                                 )
                             }
                             OutlinedButton(
-                                onClick = { viewModel.extendSessionTwoHours() },
+                                onClick = { showAddingTimeDialog = true },
                                 shape = RoundedCornerShape(50),
                                 border = BorderStroke(1.5.dp, EmeraldPrimary),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
@@ -716,7 +721,7 @@ fun AtNetVpnDashboard(
                                     .testTag("extend_time_button"),
                             ) {
                                 Text(
-                                    text = "EXTEND: +2 HRS",
+                                    text = "WATCH AD: +2 HRS",
                                     color = EmeraldDeep,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp,
@@ -936,35 +941,100 @@ fun AtNetVpnDashboard(
         )
     }
 
-    if (showTelegramDialog) {
-        AlertDialog(
-            onDismissRequest = { showTelegramDialog = false },
-            title = { Text("AT NET VPN Community") },
-            text = {
-                Text(
-                    "Join our Telegram channel for updated server nodes, DNSTT keys, Hysteria 2 configs, and network payload tweaks.",
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showTelegramDialog = false
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/telegram")),
-                            )
+    if (showAddingTimeDialog) {
+        var isWatchingAd by remember { mutableStateOf(false) }
+        var secondsLeft by remember { mutableStateOf(3) }
+
+        LaunchedEffect(isWatchingAd) {
+            if (isWatchingAd) {
+                for (sec in 3 downTo 1) {
+                    secondsLeft = sec
+                    delay(1000L)
+                }
+                viewModel.extendSessionTwoHours()
+                isWatchingAd = false
+                showAddingTimeDialog = false
+            }
+        }
+
+        MyApplicationTheme(darkTheme = true) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (!isWatchingAd) {
+                        showAddingTimeDialog = false
+                    }
+                },
+                containerColor = DarkDialogSurface,
+                title = { Text("Adding Time") },
+                text = {
+                    if (!isWatchingAd) {
+                        Text(
+                            "Watch advertisement to receive:\n\n• 2 additional hours.\n\nYou must watch the advertisement to completion to receive the reward.",
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text("Advertisement in progress... ${secondsLeft}s remaining before reward is granted.")
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
-                    },
-                ) {
-                    Text("Open Telegram")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showTelegramDialog = false }) {
-                    Text("Close")
-                }
-            },
-        )
+                    }
+                },
+                confirmButton = {
+                    if (!isWatchingAd) {
+                        TextButton(
+                            onClick = { isWatchingAd = true },
+                            modifier = Modifier.testTag("watch_ad_confirm_button"),
+                        ) {
+                            Text("Watch")
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            isWatchingAd = false
+                            showAddingTimeDialog = false
+                        },
+                        modifier = Modifier.testTag("watch_ad_cancel_button"),
+                    ) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+    }
+
+    if (showTelegramDialog) {
+        MyApplicationTheme(darkTheme = true) {
+            AlertDialog(
+                onDismissRequest = { showTelegramDialog = false },
+                containerColor = DarkDialogSurface,
+                title = { Text("AT NET VPN Community") },
+                text = {
+                    Text(
+                        "Join our Telegram channel for updated server nodes, DNSTT keys, Hysteria 2 configs, and network payload tweaks.",
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showTelegramDialog = false
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/telegram")),
+                                )
+                            }
+                        },
+                    ) {
+                        Text("Open Telegram")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showTelegramDialog = false }) {
+                        Text("Close")
+                    }
+                },
+            )
+        }
     }
 }
 

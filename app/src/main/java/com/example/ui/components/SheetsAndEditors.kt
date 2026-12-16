@@ -77,6 +77,7 @@ import com.example.data.model.TweakProfile
 import com.example.data.repository.AppPreferences
 import com.example.ui.InstalledAppItem
 import com.example.ui.theme.JetBrainsMono
+import com.example.ui.theme.MyApplicationTheme
 import com.example.vpn.LogLevel
 import com.example.vpn.NativeCapabilities
 import com.example.vpn.VpnLogEntry
@@ -110,11 +111,12 @@ fun ServerSelectorSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
-    ) {
+    MyApplicationTheme(darkTheme = true) {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = DarkDialogSurface,
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -222,6 +224,7 @@ fun ServerSelectorSheet(
             }
         }
     }
+}
 }
 
 @Composable
@@ -349,11 +352,12 @@ fun TweakSelectorSheet(
         tweaks.filter { networkFilter == null || it.networkTag == networkFilter }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
-    ) {
+    MyApplicationTheme(darkTheme = true) {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = DarkDialogSurface,
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -491,6 +495,7 @@ fun TweakSelectorSheet(
         }
     }
 }
+}
 
 @Composable
 fun LogsAndDiagnosticsDialog(
@@ -503,17 +508,18 @@ fun LogsAndDiagnosticsDialog(
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-            color = MaterialTheme.colorScheme.background,
+    MyApplicationTheme(darkTheme = true) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+                color = DarkDialogSurface,
+            ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
@@ -662,6 +668,7 @@ fun LogsAndDiagnosticsDialog(
         }
     }
 }
+}
 
 @Composable
 private fun EngineBadgeRow(label: String, ready: Boolean, fallbackNote: String) {
@@ -694,17 +701,18 @@ fun SettingsAndSplitTunnelDialog(
     var udpEnabled by remember(preferences) { mutableStateOf(preferences.udpForwardingEnabled) }
     var wakeLockEnabled by remember(preferences) { mutableStateOf(preferences.wakeLockEnabled) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-            color = MaterialTheme.colorScheme.background,
+    MyApplicationTheme(darkTheme = true) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+                color = DarkDialogSurface,
+            ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
@@ -819,4 +827,5 @@ fun SettingsAndSplitTunnelDialog(
             }
         }
     }
+}
 }

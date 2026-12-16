@@ -285,15 +285,14 @@ object NativeBinaryLocator {
 }
 
 /**
- * Exact reflection bridge to 2dust/AndroidLibXrayLite (app/libs/libv2ray.aar).
- * Verified method signatures:
- *  - Libv2ray.initCoreEnv(String, String)
- *  - Libv2ray.newCoreController(CoreCallbackHandler): CoreController
- *  - CoreController.startLoop(String, int)
- *  - CoreController.stopLoop()
+ * Direct integration with 2dust/AndroidLibXrayLite (app/libs/libv2ray.aar).
+ * Calls Libv2ray.initCoreEnv, Libv2ray.newCoreController, CoreController.startLoop,
+ * CoreController.measureDelay, Libv2ray.measureOutboundDelay, and
+ * CoreController.queryAllOutboundTrafficStats directly while avoiding eager
+ * static loading of libgojni.so during UI initialization.
  */
 object XrayCoreBridge {
-    private var controllerInstance: Any? = null
+    private var controllerInstance: libv2ray.CoreController? = null
 
     @Volatile
     var hasInitialized: Boolean = false
@@ -323,38 +322,30 @@ object XrayCoreBridge {
         return try {
             ensureGeoAssets(context)
             hasInitialized = true
-            val libV2rayClass = Class.forName("libv2ray.Libv2ray")
-            val assetsDir = context.filesDir.absolutePath
-            libV2rayClass.getMethod("initCoreEnv", String::class.java, String::class.java)
-                .invoke(null, assetsDir, "")
+            libv2ray.Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
+            val coreVer = runCatching { libv2ray.Libv2ray.checkVersionX() }.getOrDefault("Xray-core")
 
-            val callbackInterface = Class.forName("libv2ray.CoreCallbackHandler")
-            val proxyCallback = java.lang.reflect.Proxy.newProxyInstance(
-                callbackInterface.classLoader,
-                arrayOf(callbackInterface),
-            ) { _, method, args ->
-                when (method.name) {
-                    "startup" -> 0L
-                    "shutdown" -> 0L
-                    "onEmitStatus" -> {
-                        val msg = args?.getOrNull(1)?.toString().orEmpty()
-                        if (msg.isNotBlank()) onLog("Xray: $msg")
-                        0L
-                    }
-                    else -> 0L
+            val callback = object : libv2ray.CoreCallbackHandler {
+                override fun startup(): Long {
+                    onLog("Xray ($coreVer) core started")
+                    return 0L
+                }
+
+                override fun shutdown(): Long {
+                    onLog("Xray ($coreVer) core stopped")
+                    return 0L
+                }
+
+                override fun onEmitStatus(code: Long, status: String?): Long {
+                    val msg = status.orEmpty()
+                    if (msg.isNotBlank()) onLog("Xray [$code]: $msg")
+                    return 0L
                 }
             }
 
-            val newCoreController = libV2rayClass.getMethod("newCoreController", callbackInterface)
-            val controller = newCoreController.invoke(null, proxyCallback)
+            val controller = libv2ray.Libv2ray.newCoreController(callback)
             controllerInstance = controller
-
-            val startLoop = controller.javaClass.getMethod(
-                "startLoop",
-                String::class.java,
-                Int::class.javaPrimitiveType,
-            )
-            startLoop.invoke(controller, xrayJson, tunFd)
+            controller.startLoop(xrayJson, tunFd)
             true
         } catch (t: Throwable) {
             val root = t.cause ?: t
@@ -363,54 +354,38 @@ object XrayCoreBridge {
         }
     }
 
-    fun isRunning(): Boolean {
-        return runCatching {
-            val controller = controllerInstance ?: return false
-            controller.javaClass.getMethod("getIsRunning").invoke(controller) as? Boolean ?: false
-        }.getOrDefault(false)
+    fun coreVersion(): String {
+        if (!hasInitialized) return ""
+        return runCatching { libv2ray.Libv2ray.checkVersionX() }.getOrDefault("")
     }
 
-    fun measureDelay(url: String = "https://www.gstatic.com/generate_204"): Long? {
-        return runCatching {
+    fun isRunning(): Boolean =
+        runCatching { controllerInstance?.isRunning ?: false }.getOrDefault(false)
+
+    fun measureDelay(url: String = "https://www.gstatic.com/generate_204"): Long? =
+        runCatching {
             val controller = controllerInstance ?: return null
-            val ms = controller.javaClass.getMethod("measureDelay", String::class.java)
-                .invoke(controller, url) as? Long ?: -1L
-            ms.takeIf { it > 0L }
+            controller.measureDelay(url).takeIf { it > 0L }
         }.getOrNull()
-    }
 
     fun measureOutboundDelay(
         context: Context,
         configJson: String,
         url: String = "https://www.gstatic.com/generate_204",
-    ): Long? {
-        return runCatching {
+    ): Long? =
+        runCatching {
             ensureGeoAssets(context)
             hasInitialized = true
-            val libV2rayClass = Class.forName("libv2ray.Libv2ray")
-            libV2rayClass.getMethod("initCoreEnv", String::class.java, String::class.java)
-                .invoke(null, context.filesDir.absolutePath, "")
-            val ms = libV2rayClass.getMethod(
-                "measureOutboundDelay",
-                String::class.java,
-                String::class.java,
-            ).invoke(null, configJson, url) as? Long ?: -1L
-            ms.takeIf { it > 0L }
+            libv2ray.Libv2ray.initCoreEnv(context.filesDir.absolutePath, "")
+            libv2ray.Libv2ray.measureOutboundDelay(configJson, url).takeIf { it > 0L }
         }.getOrNull()
-    }
 
-    fun queryTrafficStats(): String {
-        return runCatching {
-            val controller = controllerInstance ?: return ""
-            controller.javaClass.getMethod("queryAllOutboundTrafficStats")
-                .invoke(controller)?.toString().orEmpty()
-        }.getOrDefault("")
-    }
+    fun queryTrafficStats(): String =
+        runCatching { controllerInstance?.queryAllOutboundTrafficStats().orEmpty() }.getOrDefault("")
 
     fun stop() {
         runCatching {
-            val controller = controllerInstance ?: return
-            controller.javaClass.getMethod("stopLoop").invoke(controller)
+            controllerInstance?.stopLoop()
             controllerInstance = null
         }
     }

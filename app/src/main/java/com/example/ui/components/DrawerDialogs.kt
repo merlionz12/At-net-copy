@@ -83,6 +83,7 @@ import com.example.data.repository.V2rayRoutingMode
 import com.example.ui.IpHunterSnapshot
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
+import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.StatusConnectedGreen
 import com.example.ui.theme.StatusDisconnectedRed
 import com.example.vpn.NativeCapabilities
@@ -96,36 +97,39 @@ fun UpdateNotesDialog(
     onSyncConfigs: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Update Notes • Build 1.4") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Config Version $configVersion",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text("• Bundled libhev-socks5-tunnel.so (JNI TUN + MapDNS) for websites & Telegram.")
-                Text("• Bundled libv2ray.aar (${nativeCaps.xrayCoreVersion.ifBlank { "Xray-core" }}) with geoip.dat & geosite.dat.")
-                Text("• Bundled libhysteria.so, libdnstt.so, libopenvpn.so & libovpnexec.so with ELF/ABI validation.")
-                Text("• Added IP Hunter, VPN Tethering proxy, V2Ray Settings, and HWID tools.")
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onSyncConfigs()
-                    onDismiss()
-                },
-            ) {
-                Text("Sync Configs")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        },
-    )
+    MyApplicationTheme(darkTheme = true) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = DarkDialogSurface,
+            title = { Text("Update Notes • Build 1.4") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Config Version $configVersion",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text("• Bundled libhev-socks5-tunnel.so (JNI TUN + MapDNS) for websites & Telegram.")
+                    Text("• Bundled libv2ray.aar (${nativeCaps.xrayCoreVersion.ifBlank { "Xray-core" }}) with geoip.dat & geosite.dat.")
+                    Text("• Bundled libhysteria.so, libdnstt.so, libopenvpn.so & libovpnexec.so with ELF/ABI validation.")
+                    Text("• Added IP Hunter, VPN Tethering proxy, V2Ray Settings, and HWID tools.")
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSyncConfigs()
+                        onDismiss()
+                    },
+                ) {
+                    Text("Sync Configs")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) { Text("Close") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -145,17 +149,18 @@ fun ServerStatusDialog(
         onCheckReachability()
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-            color = MaterialTheme.colorScheme.background,
+    MyApplicationTheme(darkTheme = true) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+                color = DarkDialogSurface,
+            ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
@@ -264,6 +269,7 @@ fun ServerStatusDialog(
         }
     }
 }
+}
 
 @Composable
 private fun ReachabilityRow(label: String, ok: Boolean, detail: String) {
@@ -316,17 +322,18 @@ fun V2raySettingsDialog(
     var routingMode by remember(preferences) { mutableStateOf(preferences.v2rayRoutingMode) }
     var domainStrategy by remember(preferences) { mutableStateOf(preferences.v2rayDomainStrategy) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-            color = MaterialTheme.colorScheme.background,
+    MyApplicationTheme(darkTheme = true) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+                color = DarkDialogSurface,
+            ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
@@ -476,6 +483,7 @@ fun V2raySettingsDialog(
         }
     }
 }
+}
 
 @Composable
 fun IpHunterDialog(
@@ -491,17 +499,18 @@ fun IpHunterDialog(
         onScan(targetPrefixes)
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
-            color = MaterialTheme.colorScheme.background,
+    MyApplicationTheme(darkTheme = true) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+                color = DarkDialogSurface,
+            ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
@@ -616,6 +625,7 @@ fun IpHunterDialog(
         }
     }
 }
+}
 
 @Composable
 fun TetheringDialog(
@@ -625,9 +635,11 @@ fun TetheringDialog(
 ) {
     var portText by remember(state.httpProxyPort) { mutableStateOf(state.httpProxyPort.toString()) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Rounded.WifiTethering, contentDescription = null, tint = EmeraldPrimary) },
+    MyApplicationTheme(darkTheme = true) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = DarkDialogSurface,
+            icon = { Icon(Icons.Rounded.WifiTethering, contentDescription = null, tint = EmeraldPrimary) },
         title = { Text("VPN Tethering (Hotspot Share)") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -671,7 +683,8 @@ fun TetheringDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Close") }
         },
-    )
+        )
+    }
 }
 
 @Composable
@@ -682,9 +695,11 @@ fun HwidDialog(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = EmeraldPrimary) },
+    MyApplicationTheme(darkTheme = true) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = DarkDialogSurface,
+            icon = { Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = EmeraldPrimary) },
         title = { Text("Device HWID") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -732,7 +747,8 @@ fun HwidDialog(
                 Text("Share")
             }
         },
-    )
+        )
+    }
 }
 
 @Composable
@@ -740,26 +756,29 @@ fun ClearAppDataDialog(
     onConfirmClear: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Rounded.DeleteForever, contentDescription = null, tint = StatusDisconnectedRed) },
-        title = { Text("Clear App Data?") },
-        text = {
-            Text("This will stop any active VPN session, clear custom servers, tweaks, logs, and reset AT NET VPN to default settings.")
-        },
-        confirmButton = {
-            Button(
-                colors = ButtonDefaults.buttonColors(containerColor = StatusDisconnectedRed),
-                onClick = {
-                    onConfirmClear()
-                    onDismiss()
-                },
-            ) {
-                Text("Clear & Reset")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
+    MyApplicationTheme(darkTheme = true) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = DarkDialogSurface,
+            icon = { Icon(Icons.Rounded.DeleteForever, contentDescription = null, tint = StatusDisconnectedRed) },
+            title = { Text("Clear App Data?") },
+            text = {
+                Text("This will stop any active VPN session, clear custom servers, tweaks, logs, and reset AT NET VPN to default settings.")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusDisconnectedRed),
+                    onClick = {
+                        onConfirmClear()
+                        onDismiss()
+                    },
+                ) {
+                    Text("Clear & Reset")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            },
+        )
+    }
 }

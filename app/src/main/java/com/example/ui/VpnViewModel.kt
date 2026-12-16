@@ -360,7 +360,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         return runCatching {
             val baseJson = V2RayJsonConverter.convertUriToJson(rawUri)
             val tweak = _uiState.value.selectedTweak
-            if (tweak != null) V2RayJsonConverter.applyTweakToXrayJson(baseJson, tweak) else baseJson
+            val host = _uiState.value.selectedServer?.host.orEmpty()
+            if (tweak != null) V2RayJsonConverter.applyTweakToXrayJson(baseJson, tweak, host) else baseJson
         }
     }
 

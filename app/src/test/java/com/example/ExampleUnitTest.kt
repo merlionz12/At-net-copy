@@ -77,10 +77,17 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun protocolEnum_containsAllFiveProtocols() {
+    fun protocolAndTunnelEnums_matchAtNetVpnSpec() {
         assertEquals(5, ProtocolType.entries.size)
+        assertEquals("OVPN", ProtocolType.OPENVPN.badgeLabel)
+        assertEquals("SSH", ProtocolType.SSH.badgeLabel)
+        assertEquals("DNSTT", ProtocolType.DNSTT.badgeLabel)
         assertEquals("UDP Hysteria", ProtocolType.HYSTERIA2.badgeLabel)
         assertEquals("V2ray", ProtocolType.V2RAY.badgeLabel)
+        assertEquals(7, com.example.data.model.TunnelType.entries.size)
+        assertEquals(6, com.example.data.model.V2rayNetworkType.entries.size)
+        assertEquals("xhttp", com.example.data.model.V2rayNetworkType.XHTTP.xrayNetwork)
+        assertEquals("httpupgrade", com.example.data.model.V2rayNetworkType.HTTP_UPGRADE.xrayNetwork)
     }
 
     @Test

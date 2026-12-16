@@ -383,11 +383,13 @@ class AtNetVpnService : VpnService() {
                     throw IllegalStateException("libv2ray.aar validation failed")
                 }
                 val baseJson = when {
+                    tweak.v2rayUseUri && tweak.v2rayUri.isNotBlank() ->
+                        V2RayJsonConverter.convertUriToJson(tweak.v2rayUri)
                     server.v2rayFullJson.isNotBlank() -> server.v2rayFullJson
                     server.v2rayRawUri.isNotBlank() -> V2RayJsonConverter.convertUriToJson(server.v2rayRawUri)
                     else -> throw IllegalArgumentException("No V2Ray URI or JSON provided for ${server.name}")
                 }
-                val tweakedJson = V2RayJsonConverter.applyTweakToXrayJson(baseJson, tweak)
+                val tweakedJson = V2RayJsonConverter.applyTweakToXrayJson(baseJson, tweak, server.host)
                 val finalJson = V2RayJsonConverter.applySettingsToXrayJson(
                     baseJson = tweakedJson,
                     localSocksPort = socksPort,
@@ -402,14 +404,15 @@ class AtNetVpnService : VpnService() {
                 )
                 val configFile = File(filesDir, "active_xray.json")
                 configFile.writeText(finalJson)
-                VpnRuntimeState.log(
-                    LogLevel.PROTOCOL,
-                    "Xray Core ${caps.xrayCoreVersion} starting on :$socksPort (${finalJson.length}B config)",
-                )
 
                 val started = XrayCoreBridge.start(applicationContext, finalJson, tunFd = 0) { msg ->
                     VpnRuntimeState.log(LogLevel.PROTOCOL, msg)
                 }
+                val liveVer = XrayCoreBridge.coreVersion().ifBlank { caps.xrayCoreVersion }
+                VpnRuntimeState.log(
+                    LogLevel.PROTOCOL,
+                    "libv2ray.aar ($liveVer) listening on :$socksPort (${finalJson.length}B config)",
+                )
                 if (started) socksPort else null
             }
 
@@ -430,18 +433,46 @@ class AtNetVpnService : VpnService() {
                 val dnsttBin = NativeBinaryLocator.findDnsttBinary(applicationContext)
                     ?: throw IllegalStateException("libdnstt.so failed ELF/ABI validation")
                 if (server.nameserverDomain.isBlank() || server.publicKey.isBlank()) {
-                    throw IllegalArgumentException("DNSTT requires nameserverDomain and publicKey")
+                    throw IllegalArgumentException("DNSTT requires Slow DNS NS Host and Slow DNS KEY")
                 }
-                val transportFlag = if (tweak.setupMode == SetupMode.DNSTT_DOH && server.dohUrl.isNotBlank()) {
-                    listOf("-doh", server.dohUrl)
+                val bugDns = tweak.bugDns.trim()
+                val transportFlag = when {
+                    bugDns.startsWith("https://", ignoreCase = true) -> listOf("-doh", bugDns)
+                    bugDns.isNotBlank() -> {
+                        val udpTarget = if (bugDns.contains(":")) bugDns else "$bugDns:53"
+                        listOf("-udp", udpTarget)
+                    }
+                    tweak.setupMode == SetupMode.DNSTT_DOH && server.dohUrl.isNotBlank() ->
+                        listOf("-doh", server.dohUrl)
+                    else -> listOf("-udp", "${server.dnsResolver.ifBlank { "8.8.8.8" }}:53")
+                }
+
+                // If SSH credentials are present (AT NET DNSTT server form), tunnel SSH over DNSTT
+                if (server.username.isNotBlank()) {
+                    val dnsttForwardPort = socksPort + 1
+                    val cmd = listOf(dnsttBin.absolutePath) +
+                        transportFlag +
+                        listOf("-pubkey", server.publicKey, server.nameserverDomain, "127.0.0.1:$dnsttForwardPort")
+                    launchNativeProcess(cmd, "DNSTT")
+                    Thread.sleep(450L)
+                    val engine = SshTunnelEngine(this, serviceScope) { level, msg ->
+                        VpnRuntimeState.log(level, msg)
+                    }
+                    sshEngine = engine
+                    engine.start(
+                        server = server,
+                        tweak = tweak.copy(setupMode = SetupMode.DIRECT),
+                        localSocksPort = socksPort,
+                        overrideConnectTarget = "127.0.0.1" to dnsttForwardPort,
+                    )
+                    socksPort
                 } else {
-                    listOf("-udp", "${server.dnsResolver.ifBlank { "8.8.8.8" }}:53")
+                    val cmd = listOf(dnsttBin.absolutePath) +
+                        transportFlag +
+                        listOf("-pubkey", server.publicKey, server.nameserverDomain, "127.0.0.1:$socksPort")
+                    launchNativeProcess(cmd, "DNSTT")
+                    socksPort
                 }
-                val cmd = listOf(dnsttBin.absolutePath) +
-                    transportFlag +
-                    listOf("-pubkey", server.publicKey, server.nameserverDomain, "127.0.0.1:$socksPort")
-                launchNativeProcess(cmd, "DNSTT")
-                socksPort
             }
 
             ProtocolType.OPENVPN -> null

@@ -4,6 +4,7 @@ import android.net.Uri
 import android.util.Base64
 import com.example.data.model.SetupMode
 import com.example.data.model.TweakProfile
+import com.example.data.model.V2rayNetworkType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -29,9 +30,18 @@ object V2RayJsonConverter {
         return buildFullXrayConfig(proxyOutbound).toString(2)
     }
 
-    fun applyTweakToXrayJson(baseJson: String, tweak: TweakProfile): String {
-        val root = JSONObject(baseJson)
-        val outbounds = root.optJSONArray("outbounds") ?: return baseJson
+    fun applyTweakToXrayJson(
+        baseJson: String,
+        tweak: TweakProfile,
+        serverHost: String = "",
+    ): String {
+        val workingJson = if (tweak.v2rayUseUri && tweak.v2rayUri.isNotBlank()) {
+            runCatching { convertUriToJson(tweak.v2rayUri.trim()) }.getOrDefault(baseJson)
+        } else {
+            baseJson
+        }
+        val root = JSONObject(workingJson)
+        val outbounds = root.optJSONArray("outbounds") ?: return workingJson
 
         var proxyIndex = -1
         for (i in 0 until outbounds.length()) {
@@ -44,16 +54,62 @@ object V2RayJsonConverter {
         if (proxyIndex < 0 && outbounds.length() > 0) {
             proxyIndex = 0
         }
-        if (proxyIndex < 0) return baseJson
+        if (proxyIndex < 0) return workingJson
 
         val proxyOutbound = outbounds.getJSONObject(proxyIndex)
         val streamSettings = proxyOutbound.optJSONObject("streamSettings") ?: JSONObject().also {
             proxyOutbound.put("streamSettings", it)
         }
 
-        val overrideSni = tweak.sniHost.trim()
-        val overrideWsHost = tweak.wsHost.trim().ifEmpty { overrideSni }
+        val resolvedServerHost = serverHost.trim()
+        fun resolveHostPlaceholder(value: String): String {
+            val trimmed = value.trim()
+            return if (resolvedServerHost.isNotEmpty()) {
+                trimmed.replace("[host]", resolvedServerHost)
+            } else if (trimmed == "[host]") {
+                ""
+            } else {
+                trimmed
+            }
+        }
+
+        val isV2rayTweak = tweak.tunnelType.equals("V2ray", ignoreCase = true) ||
+            tweak.setupMode == SetupMode.V2RAY_SNI_OVERRIDE
+
+        // Apply Address & Port overrides when non-URI V2ray tweak specifies them
+        if (isV2rayTweak && !tweak.v2rayUseUri) {
+            val targetAddress = resolveHostPlaceholder(tweak.v2rayAddress)
+            val targetPort = tweak.v2rayPort
+            val settings = proxyOutbound.optJSONObject("settings")
+            val vnextFirst = settings?.optJSONArray("vnext")?.optJSONObject(0)
+            val serverFirst = settings?.optJSONArray("servers")?.optJSONObject(0)
+            if (targetAddress.isNotEmpty()) {
+                vnextFirst?.put("address", targetAddress)
+                serverFirst?.put("address", targetAddress)
+            }
+            if (targetPort > 0) {
+                vnextFirst?.put("port", targetPort)
+                serverFirst?.put("port", targetPort)
+            }
+        }
+
+        val overrideSni = resolveHostPlaceholder(tweak.sniHost)
+        val overrideWsHost = resolveHostPlaceholder(tweak.wsHost).ifEmpty { overrideSni }
         val overrideWsPath = tweak.wsPath.trim()
+
+        if (isV2rayTweak && !tweak.v2rayUseUri) {
+            val mappedNet = V2rayNetworkType.entries
+                .firstOrNull { it.displayName.equals(tweak.v2rayNetwork, ignoreCase = true) }
+                ?.xrayNetwork
+            if (mappedNet != null) {
+                streamSettings.put("network", mappedNet)
+            }
+            if (!tweak.v2rayTlsEnabled) {
+                streamSettings.put("security", "none")
+            } else if (streamSettings.optString("security", "none") == "none") {
+                streamSettings.put("security", "tls")
+            }
+        }
 
         val shouldApplySni = overrideSni.isNotEmpty() && (
             tweak.setupMode == SetupMode.V2RAY_SNI_OVERRIDE ||
@@ -62,7 +118,7 @@ object V2RayJsonConverter {
                 tweak.setupMode == SetupMode.HTTP_PAYLOAD
             )
 
-        if (shouldApplySni) {
+        if (shouldApplySni && (!isV2rayTweak || tweak.v2rayTlsEnabled)) {
             val security = streamSettings.optString("security")
             when {
                 security.equals("reality", ignoreCase = true) -> {
@@ -102,55 +158,75 @@ object V2RayJsonConverter {
         }
 
         val network = streamSettings.optString("network", "tcp").lowercase()
-        if (network == "ws") {
-            val wsSettings = streamSettings.optJSONObject("wsSettings") ?: JSONObject().also {
-                streamSettings.put("wsSettings", it)
+        when (network) {
+            "ws", "httpupgrade" -> {
+                val key = if (network == "httpupgrade") "httpupgradeSettings" else "wsSettings"
+                val wsSettings = streamSettings.optJSONObject(key) ?: JSONObject().also {
+                    streamSettings.put(key, it)
+                }
+                if (overrideWsPath.isNotEmpty() && overrideWsPath != "/") {
+                    wsSettings.put("path", overrideWsPath)
+                } else if (!wsSettings.has("path")) {
+                    wsSettings.put("path", "/")
+                }
+                if (overrideWsHost.isNotEmpty()) {
+                    if (network == "httpupgrade") {
+                        wsSettings.put("host", overrideWsHost)
+                    } else {
+                        val headers = wsSettings.optJSONObject("headers") ?: JSONObject()
+                        headers.put("Host", overrideWsHost)
+                        wsSettings.put("headers", headers)
+                    }
+                }
             }
-            if (overrideWsPath.isNotEmpty() && overrideWsPath != "/") {
-                wsSettings.put("path", overrideWsPath)
-            } else if (!wsSettings.has("path")) {
-                wsSettings.put("path", "/")
+            "xhttp", "splithttp" -> {
+                val xhttpSettings = streamSettings.optJSONObject("xhttpSettings") ?: JSONObject().also {
+                    streamSettings.put("xhttpSettings", it)
+                }
+                xhttpSettings.put("path", overrideWsPath.ifEmpty { "/" })
+                if (overrideWsHost.isNotEmpty()) {
+                    xhttpSettings.put("host", overrideWsHost)
+                }
+                if (!xhttpSettings.has("mode")) {
+                    xhttpSettings.put("mode", "auto")
+                }
             }
-            if (overrideWsHost.isNotEmpty()) {
-                val headers = wsSettings.optJSONObject("headers") ?: JSONObject()
-                headers.put("Host", overrideWsHost)
-                wsSettings.put("headers", headers)
+            "grpc" -> {
+                val grpcSettings = streamSettings.optJSONObject("grpcSettings") ?: JSONObject().also {
+                    streamSettings.put("grpcSettings", it)
+                }
+                if (!grpcSettings.has("serviceName")) {
+                    grpcSettings.put("serviceName", overrideWsPath.trimStart('/'))
+                }
             }
-        } else if (network == "xhttp" || network == "splithttp") {
-            val xhttpSettings = streamSettings.optJSONObject("xhttpSettings") ?: JSONObject().also {
-                streamSettings.put("xhttpSettings", it)
+            "http", "h2" -> {
+                val httpSettings = streamSettings.optJSONObject("httpSettings") ?: JSONObject().also {
+                    streamSettings.put("httpSettings", it)
+                }
+                if (overrideWsHost.isNotEmpty()) {
+                    httpSettings.put("host", JSONArray().put(overrideWsHost))
+                }
+                if (overrideWsPath.isNotEmpty() && overrideWsPath != "/") {
+                    httpSettings.put("path", overrideWsPath)
+                }
             }
-            xhttpSettings.put("path", overrideWsPath.ifEmpty { "/" })
-            if (overrideWsHost.isNotEmpty()) {
-                xhttpSettings.put("host", overrideWsHost)
+            "tcp" -> {
+                if (tweak.setupMode == SetupMode.HTTP_PAYLOAD && overrideWsHost.isNotEmpty()) {
+                    val tcpSettings = streamSettings.optJSONObject("tcpSettings") ?: JSONObject()
+                    val header = tcpSettings.optJSONObject("header") ?: JSONObject()
+                    header.put("type", "http")
+                    val request = header.optJSONObject("request") ?: JSONObject()
+                    val headers = request.optJSONObject("headers") ?: JSONObject()
+                    headers.put("Host", JSONArray().put(overrideWsHost))
+                    request.put("headers", headers)
+                    if (overrideWsPath.isNotEmpty()) {
+                        request.put("path", JSONArray().put(overrideWsPath))
+                    }
+                    header.put("request", request)
+                    tcpSettings.put("header", header)
+                    streamSettings.put("tcpSettings", tcpSettings)
+                }
             }
-            if (!xhttpSettings.has("mode")) {
-                xhttpSettings.put("mode", "auto")
-            }
-        } else if (network == "http" || network == "h2") {
-            val httpSettings = streamSettings.optJSONObject("httpSettings") ?: JSONObject().also {
-                streamSettings.put("httpSettings", it)
-            }
-            if (overrideWsHost.isNotEmpty()) {
-                httpSettings.put("host", JSONArray().put(overrideWsHost))
-            }
-            if (overrideWsPath.isNotEmpty() && overrideWsPath != "/") {
-                httpSettings.put("path", overrideWsPath)
-            }
-        } else if (network == "tcp" && tweak.setupMode == SetupMode.HTTP_PAYLOAD && overrideWsHost.isNotEmpty()) {
-            val tcpSettings = streamSettings.optJSONObject("tcpSettings") ?: JSONObject()
-            val header = tcpSettings.optJSONObject("header") ?: JSONObject()
-            header.put("type", "http")
-            val request = header.optJSONObject("request") ?: JSONObject()
-            val headers = request.optJSONObject("headers") ?: JSONObject()
-            headers.put("Host", JSONArray().put(overrideWsHost))
-            request.put("headers", headers)
-            if (overrideWsPath.isNotEmpty()) {
-                request.put("path", JSONArray().put(overrideWsPath))
-            }
-            header.put("request", request)
-            tcpSettings.put("header", header)
-            streamSettings.put("tcpSettings", tcpSettings)
         }
 
         return root.toString(2)

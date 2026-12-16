@@ -7,7 +7,7 @@ enum class ProtocolType(
 ) {
     OPENVPN("OpenVPN", "OVPN", 110),
     SSH("SSH Tunnel", "SSH", 22),
-    DNSTT("DNSTT SlowDNS", "Slow DNS", 53),
+    DNSTT("DNSTT SlowDNS", "DNSTT", 53),
     HYSTERIA2("UDP Hysteria 2", "UDP Hysteria", 443),
     V2RAY("V2Ray / Xray", "V2ray", 443),
 }
@@ -42,6 +42,15 @@ enum class TunnelType(val displayName: String, val setupMode: SetupMode) {
     UDP_HYSTERIA("UDP Hysteria", SetupMode.HYSTERIA_OBFS),
     V2RAY("V2ray", SetupMode.V2RAY_SNI_OVERRIDE),
     SLOW_DNS("Slow DNS", SetupMode.DNSTT_UDP),
+}
+
+enum class V2rayNetworkType(val displayName: String, val xrayNetwork: String) {
+    WEBSOCKET("Websocket", "ws"),
+    TCP("TCP", "tcp"),
+    GRPC("gRPC", "grpc"),
+    XHTTP("XHTTP", "xhttp"),
+    KCP("KCP", "kcp"),
+    HTTP_UPGRADE("HTTPUpgrade", "httpupgrade"),
 }
 
 data class ServerProfile(
@@ -96,4 +105,12 @@ data class TweakProfile(
     val sniHost: String = "",
     val wsPath: String = "/",
     val wsHost: String = "",
+    // V2ray & Slow DNS tweak parameters
+    val v2rayUseUri: Boolean = false,
+    val v2rayUri: String = "",
+    val v2rayNetwork: String = "Websocket",
+    val v2rayTlsEnabled: Boolean = true,
+    val v2rayAddress: String = "[host]",
+    val v2rayPort: Int = 443,
+    val bugDns: String = "",
 )
