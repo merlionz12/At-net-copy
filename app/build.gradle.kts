@@ -107,7 +107,7 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
-fun ensureLibV2rayAarAndGojni(targetFile: File, jniLibsDir: File) {
+fun ensureV2rayJavaWrapperAar(targetFile: File) {
   if (!targetFile.exists() || targetFile.length() < 10_000_000L) {
     targetFile.parentFile?.mkdirs()
     val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
@@ -129,9 +129,9 @@ fun ensureLibV2rayAarAndGojni(targetFile: File, jniLibsDir: File) {
           break
         }
       }
-      val active = conn ?: error("Failed to resolve libv2ray.aar download URL")
+      val active = conn ?: error("Failed to resolve libv2ray.aar wrapper URL")
       if (active.responseCode !in 200..299) {
-        error("HTTP ${active.responseCode} downloading libv2ray.aar")
+        error("HTTP ${active.responseCode} downloading libv2ray.aar wrapper")
       }
       active.inputStream.use { inp ->
         tmpFile.outputStream().use { out -> inp.copyTo(out) }
@@ -145,30 +145,12 @@ fun ensureLibV2rayAarAndGojni(targetFile: File, jniLibsDir: File) {
       if (tmpFile.exists()) tmpFile.delete()
     }
   }
-
-  val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-  val missingAbis = abis.filter { abi ->
-    val soFile = File(jniLibsDir, "$abi/libgojni.so")
-    !soFile.exists() || soFile.length() < 10_000_000L
-  }
-  if (missingAbis.isNotEmpty() && targetFile.exists()) {
-    ZipFile(targetFile).use { zip ->
-      for (abi in missingAbis) {
-        val entry = zip.getEntry("jni/$abi/libgojni.so") ?: continue
-        val outFile = File(jniLibsDir, "$abi/libgojni.so")
-        outFile.parentFile?.mkdirs()
-        zip.getInputStream(entry).use { inp ->
-          outFile.outputStream().use { out -> inp.copyTo(out) }
-        }
-      }
-    }
-  }
 }
 
-ensureLibV2rayAarAndGojni(file("libs/libv2ray.aar"), file("src/main/jniLibs"))
+ensureV2rayJavaWrapperAar(file("libs/libv2ray.aar"))
 
 dependencies {
-  // Native Xray / V2Ray GoMobile AAR (libv2ray.aar from 2dust/AndroidLibXrayLite)
+  // Java/Kotlin binding classes for built-in jniLibs/*/libgojni.so
   implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
 
   implementation(platform(libs.androidx.compose.bom))

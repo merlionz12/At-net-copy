@@ -135,7 +135,6 @@ class ExampleUnitTest {
             val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
             val libs = listOf(
                 "libhev-socks5-tunnel.so",
-                "libgojni.so",
                 "libdnstt.so",
                 "libhysteria.so",
                 "libopenvpn.so",
@@ -152,6 +151,24 @@ class ExampleUnitTest {
                     )
                     assertTrue("Invalid ELF $abi/$lib: ${result.detail}", result.isValid)
                     assertEquals(abi, result.detectedArch)
+                }
+            }
+
+            val aarFile = File("libs/libv2ray.aar").takeIf { it.exists() }
+                ?: File("app/libs/libv2ray.aar")
+            if (aarFile.exists()) {
+                java.util.zip.ZipFile(aarFile).use { zip ->
+                    for (abi in abis) {
+                        val entry = zip.getEntry("jni/$abi/libgojni.so")
+                        assertTrue("Missing jni/$abi/libgojni.so in libv2ray.aar", entry != null)
+                        val magic = zip.getInputStream(entry).use { inp ->
+                            ByteArray(4).also { inp.read(it) }
+                        }
+                        assertEquals(0x7F.toByte(), magic[0])
+                        assertEquals('E'.code.toByte(), magic[1])
+                        assertEquals('L'.code.toByte(), magic[2])
+                        assertEquals('F'.code.toByte(), magic[3])
+                    }
                 }
             }
         } finally {
@@ -352,5 +369,77 @@ class ExampleUnitTest {
         assertEquals("UDP Connected Successfully", logged.message)
         assertEquals(com.example.vpn.LogStyle.SUCCESS_GREEN, logged.style)
         assertTrue(Regex("^\\d{2}:\\d{2}:\\d{2} (AM|PM)$").matches(logged.timestamp))
+    }
+
+    @Test
+    fun openVpnConfigNormalizer_supportsOpenVpnConnectMultiRemoteLegacyAndSummary() {
+        val ovpnConnectProfile = """
+            # OVPN_ACCESS_SERVER_PROFILE=corp-vpn.example.com
+            client
+            dev tun
+            remote edge1.example.com 1194 udp
+            remote edge2.example.com 443 tcp
+            ns-cert-type server
+            cipher BF-CBC
+            comp-lzo
+            auth-user-pass
+            http-proxy 10.0.0.1 3128 proxy-creds.txt
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIICMTCCAZqgAwIBAgIUAaQBApMS2dYBqYPcA3Pa7cjjw7cwDQYJKoZIhvcNAQEL
+            -----END CERTIFICATE-----
+            </ca>
+            <tls-crypt>
+            -----BEGIN OpenVPN Static key V1-----
+            00112233445566778899aabbccddeeff
+            -----END OpenVPN Static key V1-----
+            </tls-crypt>
+        """.trimIndent()
+
+        val summary = OpenVpnConfigNormalizer.summarizeProfile(ovpnConnectProfile)
+        assertEquals("corp-vpn.example.com", summary.profileName)
+        assertEquals(2, summary.remotes.size)
+        assertEquals("edge1.example.com", summary.remotes[0].host)
+        assertEquals(1194, summary.remotes[0].port)
+        assertEquals("udp", summary.remotes[0].proto)
+        assertEquals("edge2.example.com", summary.remotes[1].host)
+        assertEquals(443, summary.remotes[1].port)
+        assertEquals("tcp", summary.remotes[1].proto)
+        assertTrue(summary.requiresCredentials)
+        assertTrue(summary.hasCa)
+        assertTrue(summary.hasTlsCrypt)
+        assertEquals("BF-CBC", summary.cipher)
+        assertEquals("lzo", summary.compression)
+
+        val server = ServerProfile(
+            id = "ovpn_connect",
+            name = "Corp OVPN",
+            countryCode = "US",
+            protocol = ProtocolType.OPENVPN,
+            host = "edge1.example.com",
+            port = 1194,
+            tcpPort = 110,
+            ovpnRawContent = ovpnConnectProfile,
+        )
+        val directTweak = TweakProfile(
+            id = "twk_direct",
+            name = "Direct",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.DIRECT,
+        )
+        val effective = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, directTweak)
+        assertTrue(effective.contains("remote edge1.example.com 1194 udp"))
+        assertTrue(effective.contains("remote edge2.example.com 443 tcp"))
+        assertTrue(effective.contains("remote-cert-tls server"))
+        assertFalse(effective.contains("ns-cert-type"))
+        assertTrue(effective.contains("providers legacy default"))
+        assertTrue(effective.contains("data-ciphers-fallback BF-CBC"))
+        assertTrue(effective.contains("connect-timeout 10"))
+        assertTrue(effective.contains("http-proxy 10.0.0.1 3128\n"))
+        assertFalse(effective.contains("proxy-creds.txt"))
+
+        assertTrue(OpenVpnManagementEngine.isIpv4Netmask("255.255.255.0"))
+        assertFalse(OpenVpnManagementEngine.isIpv4Netmask("10.8.0.13"))
     }
 }

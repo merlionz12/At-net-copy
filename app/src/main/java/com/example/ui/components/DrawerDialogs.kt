@@ -114,9 +114,9 @@ fun UpdateNotesDialog(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    Text("• Bundled libhev-socks5-tunnel.so (JNI TUN + MapDNS) for websites & Telegram.")
-                    Text("• Bundled libv2ray.aar (${nativeCaps.xrayCoreVersion.ifBlank { "Xray-core" }}) with geoip.dat & geosite.dat.")
-                    Text("• Bundled libhysteria.so, libdnstt.so, libopenvpn.so & libovpnexec.so with ELF/ABI validation.")
+                    Text("• Built-in libhev-socks5-tunnel.so (TUN2SOCKS + MapDNS) for websites & Telegram.")
+                    Text("• Built-in libgojni.so (${nativeCaps.xrayCoreVersion.ifBlank { "Xray-core" }}) for V2Ray / Xray.")
+                    Text("• Built-in libhysteria.so, libdnstt.so, libopenvpn.so & libovpnexec.so from jniLibs.")
                     Text("• Added IP Hunter, VPN Tethering proxy, V2Ray Settings, and HWID tools.")
                 }
             },

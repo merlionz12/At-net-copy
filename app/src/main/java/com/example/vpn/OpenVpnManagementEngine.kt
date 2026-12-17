@@ -38,6 +38,7 @@ class OpenVpnManagementEngine(
     private val scope: CoroutineScope,
     private val onTrafficBytes: (upBytes: Long, downBytes: Long) -> Unit,
     private val onLog: (LogLevel, String, LogStyle) -> Unit,
+    private val onConnectionLost: (String) -> Unit = {},
 ) {
     private val stopped = AtomicBoolean(false)
     private var serverSocket: LocalServerSocket? = null
@@ -59,6 +60,7 @@ class OpenVpnManagementEngine(
     private var waitingHoldRelease = false
     private var lastHoldReleaseMs = 0L
     private var activeRelayPort: Int? = null
+    private var lastFatalReason: String? = null
 
     private val tunReady = CompletableDeferred<Result<String>>()
 
@@ -112,6 +114,12 @@ class OpenVpnManagementEngine(
             "--management-signal",
             "--management-forget-disconnect",
             "--machine-readable-output",
+            "--setenv",
+            "IV_GUI_VER",
+            "net.openvpn.connect.android_3.3.4",
+            "--setenv",
+            "IV_PLAT_VER",
+            "android-${android.os.Build.VERSION.RELEASE}",
             "--cd",
             vpnService.filesDir.absolutePath,
             "--config",
@@ -138,15 +146,16 @@ class OpenVpnManagementEngine(
                 }
             }
             val code = runCatching { proc.waitFor() }.getOrNull()
+            val reason = lastFatalReason ?: "OpenVPN exited (code=$code)"
             if (!tunReady.isCompleted) {
                 tunReady.complete(
                     Result.failure(
                         IllegalStateException("OpenVPN exited (code=$code) before opening TUN"),
                     ),
                 )
-            }
-            if (!stopped.get() && code != null) {
-                onLog(LogLevel.WARN, "OpenVPN exited with code $code", LogStyle.WARNING)
+            } else if (!stopped.get()) {
+                onLog(LogLevel.WARN, reason, LogStyle.WARNING)
+                onConnectionLost(reason)
             }
         }
 
@@ -217,6 +226,14 @@ class OpenVpnManagementEngine(
 
         when (cmd) {
             "INFO" -> Unit
+            "INFOMSG" -> {
+                if (arg.isNotBlank()) {
+                    onLog(LogLevel.PROTOCOL, arg.trim(), LogStyle.DEFAULT)
+                }
+            }
+            "AUTH_PENDING" -> {
+                onLog(LogLevel.PROTOCOL, "AUTH_PENDING (awaiting server response)", LogStyle.DEFAULT)
+            }
             "HOLD" -> {
                 waitingHoldRelease = true
                 val now = System.currentTimeMillis()
@@ -225,10 +242,10 @@ class OpenVpnManagementEngine(
                 }
                 waitingHoldRelease = false
                 lastHoldReleaseMs = System.currentTimeMillis()
-                sendCommand("hold release\n")
                 sendCommand("bytecount 2\n")
                 sendCommand("state on\n")
                 sendCommand("log on\n")
+                sendCommand("hold release\n")
             }
 
             "PROXY" -> {
@@ -278,6 +295,7 @@ class OpenVpnManagementEngine(
                         }
                     }
                     "ASSIGN_IP" -> onLog(LogLevel.INFO, "ASSIGN_IP", LogStyle.SUCCESS_GREEN)
+                    "ADD_ROUTES" -> onLog(LogLevel.PROTOCOL, "ADD_ROUTES", LogStyle.DEFAULT)
                     "CONNECTED" -> {
                         onLog(LogLevel.INFO, "Session is ACTIVE", LogStyle.SUCCESS_GREEN)
                         onLog(LogLevel.INFO, "Connected", LogStyle.SUCCESS_GREEN)
@@ -285,6 +303,10 @@ class OpenVpnManagementEngine(
                     "RECONNECTING" -> {
                         val suffix = if (detail.isNotBlank()) " ($detail)" else ""
                         onLog(LogLevel.WARN, "RECONNECTING$suffix", LogStyle.READY_ORANGE)
+                    }
+                    "EXITING" -> {
+                        val suffix = if (detail.isNotBlank()) " ($detail)" else ""
+                        onLog(LogLevel.WARN, "EXITING$suffix", LogStyle.WARNING)
                     }
                     else -> {
                         val lineText = if (detail.isNotBlank() && stateName !in setOf("WAIT", "CONNECTING", "GET_CONFIG")) {
@@ -320,13 +342,15 @@ class OpenVpnManagementEngine(
                     }
                     val formatted = formatOpenVpnProtocolMessage(rawMsg)
                     onLog(lvl, formatted, style)
-                    if (!tunReady.isCompleted && (
-                            rawMsg.contains("Options error:", ignoreCase = true) ||
-                                rawMsg.contains("AUTH_FAILED", ignoreCase = true) ||
-                                rawMsg.contains("FATAL:", ignoreCase = true)
-                            )
-                    ) {
-                        tunReady.complete(Result.failure(IllegalStateException(rawMsg)))
+                    val isFatal = rawMsg.contains("Options error:", ignoreCase = true) ||
+                        rawMsg.contains("AUTH_FAILED", ignoreCase = true) ||
+                        rawMsg.contains("FATAL:", ignoreCase = true) ||
+                        rawMsg.contains("Exiting due to fatal error", ignoreCase = true)
+                    if (isFatal) {
+                        lastFatalReason = rawMsg
+                        if (!tunReady.isCompleted) {
+                            tunReady.complete(Result.failure(IllegalStateException(rawMsg)))
+                        }
                     }
                 }
             }
@@ -338,11 +362,13 @@ class OpenVpnManagementEngine(
     private fun handlePasswordPrompt(argument: String, server: ServerProfile) {
         if (argument.startsWith("Auth-Token:") || argument.startsWith("Verification Failed")) {
             if (argument.startsWith("Verification Failed")) {
+                val reason = "OpenVPN authentication failed (check username/password)"
+                lastFatalReason = reason
                 onLog(LogLevel.ERROR, "OpenVPN auth failed: $argument", LogStyle.ERROR)
                 if (!tunReady.isCompleted) {
-                    tunReady.complete(
-                        Result.failure(IllegalStateException("OpenVPN authentication failed (check username/password)")),
-                    )
+                    tunReady.complete(Result.failure(IllegalStateException(reason)))
+                } else if (!stopped.get()) {
+                    onConnectionLost(reason)
                 }
             }
             return
@@ -356,7 +382,11 @@ class OpenVpnManagementEngine(
         val pass = server.password
         when (needed) {
             "Auth" -> {
-                onLog(LogLevel.PROTOCOL, "Creds: Username/Password", LogStyle.DEFAULT)
+                if (user.isBlank() && pass.isBlank()) {
+                    onLog(LogLevel.WARN, "Auth requested: username/password not set in Server profile", LogStyle.WARNING)
+                } else {
+                    onLog(LogLevel.PROTOCOL, "Creds: Username/Password", LogStyle.DEFAULT)
+                }
                 if (user.isNotBlank()) {
                     sendCommand("username 'Auth' ${escapeOpenVpnToken(user)}\n")
                 }
@@ -396,7 +426,9 @@ class OpenVpnManagementEngine(
                 if (p.size >= 3) {
                     localIpv4 = p[0]
                     val mode = p.getOrNull(3).orEmpty()
-                    localIpv4Prefix = if (mode.equals("subnet", ignoreCase = true) || p[1].startsWith("255.")) {
+                    localIpv4Prefix = if (mode.equals("subnet", ignoreCase = true) ||
+                        (mode.isBlank() && isIpv4Netmask(p[1]))
+                    ) {
                         netmaskToPrefixLength(p[1])
                     } else {
                         32
@@ -616,6 +648,19 @@ class OpenVpnManagementEngine(
                 val masked = ipInt and mask
                 "${(masked ushr 24) and 0xFF}.${(masked ushr 16) and 0xFF}.${(masked ushr 8) and 0xFF}.${masked and 0xFF}"
             }.getOrDefault(ip.trim())
+        }
+
+        fun isIpv4Netmask(value: String): Boolean {
+            return runCatching {
+                val parts = value.trim().split('.')
+                if (parts.size != 4) return false
+                val octets = parts.map { it.toIntOrNull() ?: return false }
+                if (octets.any { it !in 0..255 }) return false
+                val mask = (octets[0] shl 24) or (octets[1] shl 16) or (octets[2] shl 8) or octets[3]
+                if (mask == 0) return true
+                val inv = mask.inv()
+                (inv and (inv + 1)) == 0
+            }.getOrDefault(false)
         }
 
         fun netmaskToPrefixLength(netmask: String): Int {

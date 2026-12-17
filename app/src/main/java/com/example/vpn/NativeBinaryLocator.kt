@@ -71,7 +71,7 @@ object NativeBinaryLocator {
             supportedAbis = supportedAbis,
         )
         val xrayInfo = BinaryValidationInfo(
-            name = "libv2ray.aar (Xray)",
+            name = "libgojni.so (V2Ray / Xray)",
             isValid = xrayValid,
             sizeBytes = xraySize,
             detectedArch = supportedAbis.firstOrNull().orEmpty(),
@@ -323,7 +323,7 @@ object NativeBinaryLocator {
             val verLabel = liveVersion.ifBlank { "Xray-core ($goJniArch)" }
             XrayValidationResult(true, verLabel, "$goJniDetail • $geoNote", goJniSize)
         } catch (t: Throwable) {
-            XrayValidationResult(false, "", "libv2ray.aar missing: ${t.message}", 0L)
+            XrayValidationResult(false, "", "libgojni.so / libv2ray binding missing: ${t.message}", 0L)
         }
     }
 

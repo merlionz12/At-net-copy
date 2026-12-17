@@ -622,14 +622,14 @@ fun LogsAndDiagnosticsDialog(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "Native Engine Validation (ELF / ABI / AAR)",
+                                                text = "Built-in Protocol Libraries (jniLibs)",
                                                 style = MaterialTheme.typography.titleSmall,
                                             )
                                             Text(
                                                 text = if (totalCount > 0) {
-                                                    "SSH2 + $readyCount/$totalCount native cores ready"
+                                                    "SSH2 + $readyCount/$totalCount built-in .so engines ready"
                                                 } else {
-                                                    "Validating native protocol cores..."
+                                                    "Verifying jniLibs/*.so engines..."
                                                 },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = Color(0xFF8AA895),
@@ -652,11 +652,11 @@ fun LogsAndDiagnosticsDialog(
                                                 )
                                             }
                                         } else {
-                                            EngineBadgeRow("libhev-socks5-tunnel.so", nativeCaps.hasHevSocks5Tunnel, "Validating...")
-                                            EngineBadgeRow("libv2ray.aar (Xray)", nativeCaps.hasXrayAar, "Validating...")
-                                            EngineBadgeRow("libhysteria.so (Hysteria 2)", nativeCaps.hasHysteria2, "Validating...")
-                                            EngineBadgeRow("libdnstt.so (DNSTT)", nativeCaps.hasDnstt, "Validating...")
-                                            EngineBadgeRow("libovpnexec.so (OpenVPN)", nativeCaps.hasOpenVpn, "Validating...")
+                                            EngineBadgeRow("libhev-socks5-tunnel.so", nativeCaps.hasHevSocks5Tunnel, "Checking...")
+                                            EngineBadgeRow("libgojni.so (V2Ray / Xray)", nativeCaps.hasXrayAar, "Checking...")
+                                            EngineBadgeRow("libhysteria.so (Hysteria 2)", nativeCaps.hasHysteria2, "Checking...")
+                                            EngineBadgeRow("libdnstt.so (DNSTT)", nativeCaps.hasDnstt, "Checking...")
+                                            EngineBadgeRow("libovpnexec.so (OpenVPN)", nativeCaps.hasOpenVpn, "Checking...")
                                         }
                                     }
                                 }

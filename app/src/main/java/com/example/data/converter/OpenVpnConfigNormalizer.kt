@@ -5,14 +5,16 @@ import com.example.data.model.SetupMode
 import com.example.data.model.TweakProfile
 
 /**
- * Normalizes any OpenVPN configuration or certificate format into a clean,
- * line-delimited OpenVPN 2.6 profile:
- * - Standard multi-line `.ovpn` files
- * - Single-line / concatenated `.ovpn` strings (e.g. `clientdev tunproto tcpremote ...`)
- * - Inline XML cert/key blocks (`<ca>-----BEGIN CERTIFICATE-----...-----END CERTIFICATE-----</ca>`)
- * - Bare PEM certificates (`-----BEGIN CERTIFICATE-----...-----END CERTIFICATE-----`)
- * - Bare Base64 X.509 certificates (`MIIC...==`)
- * - Placeholder `remote ServerIP 1194` / `remote [host] [port]` resolution + OpenVPN 2.6 `data-ciphers` fallback
+ * OpenVPN Connect (net.openvpn.openvpn) & OpenVPN 2.6/2.7 compatible profile normalizer.
+ *
+ * Supports:
+ * - Standard multi-line `.ovpn` files (including Access Server / CloudConnexa / router configs)
+ * - Multi-remote & `<connection>` failover blocks
+ * - Single-line / concatenated `.ovpn` strings (`clientdev tunproto tcpremote ...`)
+ * - Inline XML blocks (`<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`, `<tls-crypt-v2>`, `<pkcs12>`, `<dh>`, `<extra-certs>`, `<http-proxy-user-pass>`, `<connection>`)
+ * - Bare PEM certificates & raw Base64 X.509 certificates
+ * - Placeholder `remote ServerIP 1194` / `remote [host] [port]` substitution
+ * - Legacy OpenVPN Connect compatibility (`ns-cert-type` -> `remote-cert-tls`, `BF-CBC` -> `providers legacy default`, `cipher` -> `data-ciphers` + `data-ciphers-fallback`)
  */
 object OpenVpnConfigNormalizer {
 
@@ -20,6 +22,21 @@ object OpenVpnConfigNormalizer {
         val host: String,
         val port: Int?,
         val proto: String?,
+    )
+
+    data class OvpnProfileSummary(
+        val profileName: String = "",
+        val remotes: List<RemoteEndpoint> = emptyList(),
+        val requiresCredentials: Boolean = false,
+        val hasCa: Boolean = false,
+        val hasClientCert: Boolean = false,
+        val hasPrivateKey: Boolean = false,
+        val hasTlsAuth: Boolean = false,
+        val hasTlsCrypt: Boolean = false,
+        val hasPkcs12: Boolean = false,
+        val clientCertOptional: Boolean = false,
+        val cipher: String = "",
+        val compression: String = "",
     )
 
     private val BLOCK_TAGS = listOf(
@@ -32,7 +49,10 @@ object OpenVpnConfigNormalizer {
         "dh",
         "extra-certs",
         "secret",
+        "pkcs12",
         "http-proxy-user-pass",
+        "connection",
+        "peer-fingerprint",
     )
 
     private val XML_BLOCK_REGEX = Regex(
@@ -56,28 +76,47 @@ object OpenVpnConfigNormalizer {
         "0.0.0.0",
     )
 
+    private val LEGACY_OPENSSL_CIPHERS = setOf(
+        "BF-CBC",
+        "DES-CBC",
+        "DES-EDE3-CBC",
+        "DESX-CBC",
+        "CAST5-CBC",
+        "RC2-CBC",
+        "RC2-40-CBC",
+        "RC2-64-CBC",
+        "IDEA-CBC",
+        "SEED-CBC",
+    )
+
     private val GLUED_DIRECTIVE_SPLITTER = Regex(
         "(?<=[A-Za-z0-9\\]\\)])(?<![_-])(?=" +
             "client(?=\\s|<|$|(?:dev|proto|remote|cipher|auth|verb|nobind|persist|ping|setenv|redirect))|" +
             "dev\\s+(?:tun|tap)|" +
             "dev-type\\s+(?:tun|tap)|" +
-            "proto\\s+(?:tcp-client|tcp-server|tcp4|tcp6|udp4|udp6|tcp|udp)|" +
+            "proto\\s+(?:tcp-client|tcp-server|tcp4-client|tcp6-client|tcp4|tcp6|udp4|udp6|tcp|udp)|" +
             "remote-cert-tls\\s+[A-Za-z0-9-]+|" +
+            "remote-random(?=[A-Za-z0-9\\s<]|$)|" +
             "remote\\s+\\S+|" +
+            "ns-cert-type\\s+[A-Za-z0-9-]+|" +
             "port\\s+\\d+|" +
             "data-ciphers-fallback\\s+[A-Za-z0-9:-]+|" +
             "data-ciphers\\s+[A-Za-z0-9:-]+|" +
             "ncp-ciphers\\s+[A-Za-z0-9:-]+|" +
             "ncp-disable(?=[A-Za-z0-9\\s<]|$)|" +
             "cipher\\s+[A-Za-z0-9-]+|" +
+            "keysize\\s+\\d+|" +
             "auth-user-pass(?=[A-Za-z0-9_\\s<]|$)|" +
             "auth-nocache(?=[A-Za-z0-9_\\s<]|$)|" +
+            "auth-retry\\s+\\S+|" +
             "auth\\s+(?:none|[A-Za-z0-9-]+)(?=[A-Za-z\\s<]|$)|" +
             "ping-timer-rem(?=[A-Za-z0-9\\s<]|$)|" +
             "ping-restart\\s+\\d+|" +
             "ping-exit\\s+\\d+|" +
             "ping\\s+\\d+|" +
             "keepalive\\s+\\d+\\s+\\d+|" +
+            "connect-retry\\s+\\S+|" +
+            "connect-timeout\\s+\\d+|" +
             "redirect-gateway(?:\\s+[a-z0-9-]+)?|" +
             "setenv-safe\\s+[A-Za-z0-9_]+\\s+\\S+|" +
             "setenv\\s+[A-Za-z0-9_]+\\s+\\S+|" +
@@ -86,9 +125,12 @@ object OpenVpnConfigNormalizer {
             "persist-key(?=[A-Za-z0-9\\s<]|$)|" +
             "persist-tun(?=[A-Za-z0-9\\s<]|$)|" +
             "comp-lzo(?:\\s+\\S+)?|" +
+            "comp-noadapt(?=[A-Za-z0-9\\s<]|$)|" +
             "compress(?:\\s+\\S+)?|" +
+            "allow-compression\\s+\\S+|" +
             "tls-client(?=[A-Za-z0-9\\s<]|$)|" +
             "tls-cipher\\s+\\S+|" +
+            "tls-cert-profile\\s+\\S+|" +
             "tls-version-min\\s+\\S+|" +
             "key-direction\\s+\\d+|" +
             "mute-replay-warnings(?=[A-Za-z0-9\\s<]|$)|" +
@@ -100,12 +142,17 @@ object OpenVpnConfigNormalizer {
             "verify-x509-name\\s+\\S+|" +
             "reneg-sec\\s+\\d+|" +
             "tun-mtu\\s+\\d+|" +
+            "tun-ipv6(?=[A-Za-z0-9\\s<]|$)|" +
+            "block-ipv6(?=[A-Za-z0-9\\s<]|$)|" +
             "mssfix\\s+\\d+|" +
             "sndbuf\\s+\\d+|" +
             "rcvbuf\\s+\\d+|" +
             "float(?=[A-Za-z0-9\\s<]|$)|" +
+            "pull-filter\\s+\\S+|" +
             "pull(?=[A-Za-z0-9\\s<]|$)|" +
+            "route-nopull(?=[A-Za-z0-9\\s<]|$)|" +
             "fast-io(?=[A-Za-z0-9\\s<]|$)|" +
+            "push-peer-info(?=[A-Za-z0-9\\s<]|$)|" +
             "ignore-unknown-option\\s+\\S+|" +
             "dhcp-option\\s+\\S+|" +
             "route\\s+\\d+\\.\\d+\\.\\d+\\.\\d+|" +
@@ -125,7 +172,7 @@ object OpenVpnConfigNormalizer {
         val extractedBlocks = mutableListOf<String>()
         val withoutXml = XML_BLOCK_REGEX.replace(unified) { match ->
             val tag = match.groupValues[1].lowercase()
-            val body = formatBlockBody(match.groupValues[2])
+            val body = formatBlockBody(tag, match.groupValues[2])
             val index = extractedBlocks.size
             extractedBlocks += "<$tag>\n$body\n</$tag>"
             "\n__OVPN_BLOCK_${index}__\n"
@@ -152,20 +199,7 @@ object OpenVpnConfigNormalizer {
             return "<ca>\n-----BEGIN CERTIFICATE-----\n$wrapped\n-----END CERTIFICATE-----\n</ca>"
         }
 
-        val directiveLines = mutableListOf<String>()
-        for (rawLine in withoutAnyPem.lines()) {
-            val trimmed = rawLine.trim()
-            if (trimmed.isEmpty()) continue
-            if (trimmed.startsWith("#") || trimmed.startsWith(";") || trimmed.startsWith("__OVPN_BLOCK_")) {
-                directiveLines += trimmed
-                continue
-            }
-            val split = GLUED_DIRECTIVE_SPLITTER.split(trimmed)
-            for (part in split) {
-                val p = part.trim()
-                if (p.isNotEmpty()) directiveLines += p
-            }
-        }
+        val directiveLines = splitGluedDirectives(withoutAnyPem)
 
         val outputLines = mutableListOf<String>()
         for (line in directiveLines) {
@@ -183,42 +217,151 @@ object OpenVpnConfigNormalizer {
         return outputLines.joinToString("\n").trim()
     }
 
-    fun extractRemoteEndpoint(rawInput: String): RemoteEndpoint? {
-        val normalized = normalizeConfigOrCert(rawInput)
-        if (normalized.isBlank()) return null
+    private fun splitGluedDirectives(text: String): List<String> {
+        val directiveLines = mutableListOf<String>()
+        for (rawLine in text.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("#") || trimmed.startsWith(";") || trimmed.startsWith("__OVPN_BLOCK_")) {
+                directiveLines += trimmed
+                continue
+            }
+            val split = GLUED_DIRECTIVE_SPLITTER.split(trimmed)
+            for (part in split) {
+                val p = part.trim()
+                if (p.isNotEmpty()) directiveLines += p
+            }
+        }
+        return directiveLines
+    }
 
-        var detectedProto: String? = null
-        var detectedHost: String? = null
-        var detectedPort: Int? = null
+    fun summarizeProfile(rawInput: String): OvpnProfileSummary {
+        val normalized = normalizeConfigOrCert(rawInput)
+        if (normalized.isBlank()) return OvpnProfileSummary()
+
+        var profileName = ""
+        var globalProto: String? = null
+        var globalPort: Int? = null
+        val remotes = mutableListOf<RemoteEndpoint>()
+        var requiresCreds = false
+        var clientCertOptional = false
+        var cipher = ""
+        var compression = ""
+        var inBlockTag: String? = null
+
+        val hasCa = Regex("(?is)<ca>").containsMatchIn(normalized) ||
+            Regex("(?im)^ca\\s+\\S+").containsMatchIn(normalized)
+        val hasClientCert = Regex("(?is)<cert>").containsMatchIn(normalized) ||
+            Regex("(?im)^cert\\s+\\S+").containsMatchIn(normalized)
+        val hasPrivateKey = Regex("(?is)<key>").containsMatchIn(normalized) ||
+            Regex("(?im)^key\\s+\\S+").containsMatchIn(normalized)
+        val hasTlsAuth = Regex("(?is)<tls-auth>").containsMatchIn(normalized) ||
+            Regex("(?im)^tls-auth\\s+\\S+").containsMatchIn(normalized)
+        val hasTlsCrypt = Regex("(?is)<tls-crypt(?:-v2)?>").containsMatchIn(normalized) ||
+            Regex("(?im)^tls-crypt(?:-v2)?\\s+\\S+").containsMatchIn(normalized)
+        val hasPkcs12 = Regex("(?is)<pkcs12>").containsMatchIn(normalized) ||
+            Regex("(?im)^pkcs12\\s+\\S+").containsMatchIn(normalized)
 
         for (line in normalized.lines()) {
             val trimmed = line.trim()
-            if (trimmed.startsWith("#") || trimmed.startsWith(";")) continue
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                val comment = trimmed.drop(1).trim()
+                if (profileName.isBlank()) {
+                    when {
+                        comment.startsWith("OVPN_ACCESS_SERVER_PROFILE=", ignoreCase = true) ->
+                            profileName = comment.substringAfter("=").trim()
+                        comment.startsWith("Profile:", ignoreCase = true) ->
+                            profileName = comment.substringAfter(":").trim()
+                        comment.startsWith("Server:", ignoreCase = true) ->
+                            profileName = comment.substringAfter(":").trim()
+                    }
+                }
+                continue
+            }
+            if (trimmed.startsWith("<") && !trimmed.startsWith("</")) {
+                inBlockTag = trimmed.trim('<', '>').lowercase()
+                continue
+            }
+            if (trimmed.startsWith("</")) {
+                inBlockTag = null
+                continue
+            }
+            if (inBlockTag != null && inBlockTag != "connection") continue
+
             val parts = trimmed.split(Regex("\\s+"))
             if (parts.isEmpty()) continue
-            when {
-                parts[0].equals("proto", ignoreCase = true) && parts.size >= 2 -> {
-                    detectedProto = parts[1].lowercase()
+            when (parts[0].lowercase()) {
+                "proto" -> if (parts.size >= 2) globalProto = parts[1].lowercase()
+                "port" -> if (parts.size >= 2) globalPort = parts[1].toIntOrNull()
+                "remote" -> if (parts.size >= 2) {
+                    val rawHost = parts[1].trim()
+                    val cleanHost = if (rawHost.lowercase() in PLACEHOLDER_HOSTS) "" else rawHost
+                    val rawPort = parts.getOrNull(2)?.toIntOrNull() ?: globalPort
+                    val rawProto = parts.getOrNull(3)?.lowercase() ?: globalProto
+                    remotes += RemoteEndpoint(cleanHost, rawPort, rawProto)
                 }
-                parts[0].equals("remote", ignoreCase = true) && parts.size >= 2 -> {
-                    val candidateHost = parts[1].trim()
-                    if (candidateHost.isNotBlank() && candidateHost.lowercase() !in PLACEHOLDER_HOSTS) {
-                        detectedHost = candidateHost
-                    }
-                    detectedPort = parts.getOrNull(2)?.toIntOrNull()
-                    if (parts.size >= 4) {
-                        detectedProto = parts[3].lowercase()
+                "auth-user-pass" -> requiresCreds = true
+                "setenv", "setenv-safe" -> {
+                    if (parts.getOrNull(1).equals("CLIENT_CERT", ignoreCase = true) &&
+                        parts.getOrNull(2) == "0"
+                    ) {
+                        clientCertOptional = true
                     }
                 }
+                "data-ciphers", "cipher" -> {
+                    if (cipher.isBlank() && parts.size >= 2) cipher = parts[1]
+                }
+                "comp-lzo" -> compression = if (parts.getOrNull(1).equals("no", ignoreCase = true)) "lzo-off" else "lzo"
+                "compress" -> compression = parts.getOrNull(1)?.lowercase() ?: "stub"
             }
         }
 
-        return if (detectedHost != null || detectedPort != null || detectedProto != null) {
-            RemoteEndpoint(
-                host = detectedHost.orEmpty(),
-                port = detectedPort,
-                proto = detectedProto,
+        val resolvedRemotes = remotes.map { ep ->
+            ep.copy(
+                port = ep.port ?: globalPort,
+                proto = ep.proto ?: globalProto,
             )
+        }
+        val effectiveName = profileName.ifBlank {
+            resolvedRemotes.firstOrNull { it.host.isNotBlank() }?.host.orEmpty()
+        }
+
+        return OvpnProfileSummary(
+            profileName = effectiveName,
+            remotes = resolvedRemotes,
+            requiresCredentials = requiresCreds,
+            hasCa = hasCa,
+            hasClientCert = hasClientCert,
+            hasPrivateKey = hasPrivateKey,
+            hasTlsAuth = hasTlsAuth,
+            hasTlsCrypt = hasTlsCrypt,
+            hasPkcs12 = hasPkcs12,
+            clientCertOptional = clientCertOptional,
+            cipher = cipher,
+            compression = compression,
+        )
+    }
+
+    fun extractRemoteEndpoint(rawInput: String): RemoteEndpoint? {
+        val summary = summarizeProfile(rawInput)
+        val firstWithHost = summary.remotes.firstOrNull { it.host.isNotBlank() }
+        if (firstWithHost != null) return firstWithHost
+        val firstAny = summary.remotes.firstOrNull()
+        if (firstAny != null) return firstAny
+
+        val normalized = normalizeConfigOrCert(rawInput)
+        var detectedProto: String? = null
+        var detectedPort: Int? = null
+        for (line in normalized.lines()) {
+            val parts = line.trim().split(Regex("\\s+"))
+            when (parts.firstOrNull()?.lowercase()) {
+                "proto" -> detectedProto = parts.getOrNull(1)?.lowercase()
+                "port" -> detectedPort = parts.getOrNull(1)?.toIntOrNull()
+            }
+        }
+        return if (detectedProto != null || detectedPort != null) {
+            RemoteEndpoint(host = "", port = detectedPort, proto = detectedProto)
         } else {
             null
         }
@@ -238,13 +381,42 @@ object OpenVpnConfigNormalizer {
         "group",
         "up",
         "down",
+        "route-up",
+        "route-pre-down",
+        "ipchange",
+        "client-connect",
+        "client-disconnect",
+        "learn-address",
+        "auth-user-pass-verify",
+        "tls-verify",
         "plugin",
         "script-security",
         "syslog",
         "log",
         "log-append",
         "status",
+        "management",
+        "management-client",
+        "management-hold",
+        "management-query-passwords",
+        "management-query-proxy",
+        "management-query-remote",
+        "management-signal",
+        "management-forget-disconnect",
+        "machine-readable-output",
+        "win-sys",
+        "ip-win32",
+        "show-net-up",
+        "dhcp-renew",
+        "dhcp-release",
+        "tap-sleep",
+        "pause-exit",
+        "service",
+        "chroot",
+        "tmp-dir",
     )
+
+    private val PROXY_AUTH_MODES = setOf("auto", "auto-nct", "stdin", "ntlm", "ntlm2", "basic")
 
     fun buildEffectiveOvpnConfig(
         server: ServerProfile,
@@ -258,6 +430,7 @@ object OpenVpnConfigNormalizer {
 
         val normalizedRaw = normalizeConfigOrCert(server.ovpnRawContent)
         val embeddedRemote = extractRemoteEndpoint(normalizedRaw)
+        val hasGlobalPort = Regex("(?im)^port\\s+\\d+").containsMatchIn(normalizedRaw)
 
         val resolvedTargetHost = server.host.trim()
             .takeIf { it.isNotBlank() && it.lowercase() !in PLACEHOLDER_HOSTS }
@@ -265,6 +438,7 @@ object OpenVpnConfigNormalizer {
 
         val effectivePort = when {
             isSsl && server.sslPort > 0 -> server.sslPort
+            embeddedRemote?.port != null && server.tcpPort == 110 -> embeddedRemote.port
             server.tcpPort > 0 && server.tcpPort != 110 -> server.tcpPort
             embeddedRemote?.port != null -> embeddedRemote.port
             server.tcpPort > 0 -> server.tcpPort
@@ -301,7 +475,9 @@ object OpenVpnConfigNormalizer {
             // If the user pasted only a certificate (<ca>...</ca>) or partial profile, add missing client/remote directives
             if (!hasClient) resultLines += "client"
             if (!hasDev) resultLines += "dev tun"
-            if (!hasProto) resultLines += "proto $effectiveProto"
+            if (!hasProto && !Regex("(?is)<connection>").containsMatchIn(normalizedRaw)) {
+                resultLines += "proto $effectiveProto"
+            }
             if (!hasRemote) {
                 if (usesDirectLoopbackRelay) {
                     resultLines += "remote 127.0.0.1 $localRelayPort"
@@ -314,22 +490,25 @@ object OpenVpnConfigNormalizer {
                 resultLines += "persist-tun"
             }
 
-            var inBlock = false
+            var currentBlockTag: String? = null
             var emittedLoopbackRemote = false
             for (line in normalizedRaw.lines()) {
                 val trimmed = line.trim()
                 if (trimmed.isEmpty()) continue
                 if (trimmed.startsWith("<") && !trimmed.startsWith("</")) {
-                    inBlock = true
+                    currentBlockTag = trimmed.trim('<', '>').lowercase()
                     resultLines += line
                     continue
                 }
                 if (trimmed.startsWith("</")) {
-                    inBlock = false
+                    currentBlockTag = null
                     resultLines += line
                     continue
                 }
-                if (inBlock || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+                if ((currentBlockTag != null && currentBlockTag != "connection") ||
+                    trimmed.startsWith("#") ||
+                    trimmed.startsWith(";")
+                ) {
                     resultLines += line
                     continue
                 }
@@ -338,10 +517,26 @@ object OpenVpnConfigNormalizer {
                 if (firstWord in UNSUPPORTED_ANDROID_PREFIXES) continue
                 if (firstWord == "setenv" && trimmed.contains("block-outside-dns", ignoreCase = true)) continue
 
+                // OpenVPN 2.6/2.7 compatibility: map legacy ns-cert-type -> remote-cert-tls
+                if (firstWord == "ns-cert-type") {
+                    val certRole = trimmed.split(Regex("\\s+")).getOrNull(1)?.lowercase() ?: "server"
+                    resultLines += "remote-cert-tls $certRole"
+                    continue
+                }
+
                 // Normalize `auth-user-pass file.txt` -> `auth-user-pass` for management-query-passwords
                 if (firstWord == "auth-user-pass") {
                     resultLines += "auth-user-pass"
                     continue
+                }
+
+                // Avoid external proxy auth filenames that do not exist on Android unless inline block is used
+                if (firstWord == "http-proxy" && !usesRelay) {
+                    val parts = trimmed.split(Regex("\\s+"))
+                    if (parts.size >= 4 && parts[3].lowercase() !in PROXY_AUTH_MODES) {
+                        resultLines += "${parts[0]} ${parts[1]} ${parts[2]}"
+                        continue
+                    }
                 }
 
                 if (usesRelay) {
@@ -368,25 +563,22 @@ object OpenVpnConfigNormalizer {
                         }
                         continue
                     }
-                    if (resolvedTargetHost.isNotBlank()) {
-                        val parts = trimmed.split(Regex("\\s+")).toMutableList()
-                        if (parts.size >= 2) {
-                            val h = parts[1].lowercase()
-                            if (h in PLACEHOLDER_HOSTS) {
-                                parts[1] = resolvedTargetHost
-                            }
-                            if (parts.size >= 3 && (parts[2] == "[port]" || parts[2] == "{port}")) {
-                                parts[2] = effectivePort.toString()
-                            } else if (parts.size == 2) {
-                                parts.add(effectivePort.toString())
-                            }
-                            // Drop trailing UDP marker if switched to TCP relay
-                            if (usesRelay && parts.size >= 4 && parts[3].startsWith("udp", ignoreCase = true)) {
-                                parts[3] = "tcp-client"
-                            }
-                            resultLines += parts.joinToString(" ")
-                            continue
+                    val parts = trimmed.split(Regex("\\s+")).toMutableList()
+                    if (parts.size >= 2) {
+                        val h = parts[1].lowercase()
+                        if (h in PLACEHOLDER_HOSTS && resolvedTargetHost.isNotBlank()) {
+                            parts[1] = resolvedTargetHost
                         }
+                        if (parts.size >= 3 && (parts[2] == "[port]" || parts[2] == "{port}")) {
+                            parts[2] = effectivePort.toString()
+                        } else if (parts.size == 2 && !hasGlobalPort) {
+                            parts.add(effectivePort.toString())
+                        }
+                        if (usesRelay && parts.size >= 4 && parts[3].startsWith("udp", ignoreCase = true)) {
+                            parts[3] = "tcp-client"
+                        }
+                        resultLines += parts.joinToString(" ")
+                        continue
                     }
                 }
 
@@ -396,7 +588,7 @@ object OpenVpnConfigNormalizer {
 
         val combinedSoFar = resultLines.joinToString("\n")
 
-        // OpenVPN 2.6/2.7 compatibility: if `cipher <X>` (especially `cipher none`) is set without `data-ciphers`,
+        // OpenVPN 2.6/2.7 compatibility: if `cipher <X>` (especially `cipher none` or `BF-CBC`) is set without `data-ciphers`,
         // explicitly register `<X>` in `data-ciphers` and `data-ciphers-fallback` so OpenVPN doesn't reject it.
         val cipherMatch = Regex("(?im)^cipher\\s+([A-Za-z0-9-]+)").find(combinedSoFar)
         val hasDataCiphers = Regex("(?im)^(?:data-ciphers|ncp-ciphers)\\s+").containsMatchIn(combinedSoFar)
@@ -415,6 +607,23 @@ object OpenVpnConfigNormalizer {
             }.distinct().joinToString(":")
             resultLines += "data-ciphers $list"
             resultLines += "data-ciphers-fallback $cipherName"
+        }
+
+        // Load OpenSSL legacy provider automatically when profile uses BF-CBC / DES / RC2 / CAST5
+        val dataCiphersLine = Regex("(?im)^(?:data-ciphers|ncp-ciphers|cipher)\\s+(.+)$")
+            .findAll(resultLines.joinToString("\n"))
+            .joinToString(":") { it.groupValues[1] }
+            .uppercase()
+        val needsLegacyProvider = LEGACY_OPENSSL_CIPHERS.any { legacy -> dataCiphersLine.contains(legacy) }
+        val hasProviders = Regex("(?im)^providers\\s+").containsMatchIn(combinedSoFar)
+        if (needsLegacyProvider && !hasProviders) {
+            resultLines += "providers legacy default"
+        }
+
+        // Faster multi-remote failover like OpenVPN Connect when connect-timeout is not set
+        val remoteCount = Regex("(?im)^remote\\s+").findAll(combinedSoFar).count()
+        if (remoteCount > 1 && !Regex("(?im)^connect-timeout\\s+").containsMatchIn(combinedSoFar)) {
+            resultLines += "connect-timeout 10"
         }
 
         if (usesHttpProxyRelay) {
@@ -438,12 +647,21 @@ object OpenVpnConfigNormalizer {
         return resultLines.joinToString("\n") + "\n"
     }
 
-    private fun formatBlockBody(rawBody: String): String {
+    private fun formatBlockBody(tag: String, rawBody: String): String {
         val trimmed = rawBody.trim()
+        if (tag == "connection") {
+            return splitGluedDirectives(trimmed).joinToString("\n")
+        }
+        if (tag == "http-proxy-user-pass" || tag == "peer-fingerprint") {
+            return trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+        }
         if (BARE_PEM_REGEX.containsMatchIn(trimmed)) {
             return BARE_PEM_REGEX.replace(trimmed) { match ->
                 formatPemBlock(match.groupValues[1].trim(), match.groupValues[2])
             }
+        }
+        if (tag == "pkcs12" && !trimmed.contains("-----BEGIN")) {
+            return wrap64(trimmed.replace(Regex("\\s+"), ""))
         }
         return trimmed
     }

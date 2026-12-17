@@ -88,9 +88,11 @@ class SshTunnelEngine(
             }
         }
 
-        val targetLabel = server.serverType.ifBlank { server.name }
-        onLog(LogLevel.PROTOCOL, "Connecting to: $connectHost : $targetLabel", LogStyle.DEFAULT)
-        onLog(LogLevel.INFO, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
+        if (tweak.setupMode != SetupMode.DIRECT) {
+            val targetLabel = server.serverType.ifBlank { server.name }
+            onLog(LogLevel.PROTOCOL, "Connecting to: $connectHost : $targetLabel", LogStyle.DEFAULT)
+            onLog(LogLevel.INFO, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
+        }
 
         jsch.hostKeyRepository = object : HostKeyRepository {
             override fun check(host: String, key: ByteArray): Int {
@@ -269,7 +271,10 @@ class SshTunnelEngine(
     }
 
     private fun startLocalSocksProxy(sshSession: Session, port: Int) {
-        val serverSocket = ServerSocket(port, 64, InetAddress.getByName("127.0.0.1"))
+        val serverSocket = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress("127.0.0.1", port), 64)
+        }
         localSocksServer = serverSocket
 
         acceptJob = scope.launch(Dispatchers.IO) {
