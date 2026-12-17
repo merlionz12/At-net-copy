@@ -9,8 +9,10 @@ import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.ProxyHTTP
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SocketFactory
+import com.jcraft.jsch.UIKeyboardInteractive
 import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,54 +22,68 @@ import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.io.PushbackInputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.Properties
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 /**
- * Pure-Kotlin SSH2 + HTTP/SSL Payload Injector engine powered by mwiede/jsch.
- * Exposes a local SOCKS5 proxy on 127.0.0.1:10808 backed by SSH direct-tcpip channels.
+ * Pure-Kotlin SSH2 + TRP Tunnel InjectorService loopback engine powered by mwiede/jsch:
+ * - Binds a local HTTP injector proxy (preferred 127.0.0.1:8989, fallback ephemeral)
+ * - Connects JSch through `ProxyHTTP("127.0.0.1", injectorPort)`
+ * - Supports DIRECT, HTTP_PAYLOAD (with Auto Replace Header), SSL_SNI, SSL_PAYLOAD, and DNSTT-SSH
+ * - Exposes a local SOCKS5 dynamic port forwarder (`127.0.0.1:localSocksPort`) over `direct-tcpip`
  */
 class SshTunnelEngine(
     private val vpnService: VpnService,
     private val scope: CoroutineScope,
     private val onLog: (LogLevel, String, LogStyle) -> Unit,
 ) {
+    private val stopped = AtomicBoolean(false)
+    private var hasStarted = false
     private var session: Session? = null
     private var localSocksServer: ServerSocket? = null
+    private var injectorServer: ServerSocket? = null
     private var acceptJob: Job? = null
-    private val socketInputStreams = ConcurrentHashMap<Socket, InputStream>()
+    private var injectorJob: Job? = null
 
     fun start(
         server: ServerProfile,
         tweak: TweakProfile,
         localSocksPort: Int = 10808,
         overrideConnectTarget: Pair<String, Int>? = null,
+        wakeLockAcquired: Boolean = false,
     ) {
-        stop()
+        stop(emitStopLogs = false)
+        stopped.set(false)
+        hasStarted = true
 
-        onLog(LogLevel.INFO, "started Tunnel Thread", LogStyle.DEFAULT)
-        onLog(LogLevel.PROTOCOL, "Starting SSH service", LogStyle.BOLD)
-
-        val jsch = JSch()
         val isSslMode = tweak.setupMode == SetupMode.SSL_SNI || tweak.setupMode == SetupMode.SSL_PAYLOAD
         val serverEffectivePort = when {
             isSslMode && server.sslPort > 0 -> server.sslPort
             server.tcpPort > 0 -> server.tcpPort
             else -> server.port
         }
-        val isWsProxyTweak = tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
-            (tweak.tunnelType.contains("WS", ignoreCase = true) &&
-                (tweak.useDefaultProxy || tweak.remoteProxyHost.isNotBlank()))
+        val usesProxyTarget = overrideConnectTarget == null && (
+            tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
+                tweak.setupMode == SetupMode.SSL_PAYLOAD ||
+                (tweak.tunnelType.contains("WS", ignoreCase = true) &&
+                    (tweak.useDefaultProxy || tweak.remoteProxyHost.isNotBlank()))
+            )
 
         val connectHost: String
         val connectPort: Int
@@ -75,33 +91,41 @@ class SshTunnelEngine(
             connectHost = overrideConnectTarget.first
             connectPort = overrideConnectTarget.second
         } else {
-            val usesProxy = isWsProxyTweak && (tweak.useDefaultProxy || tweak.remoteProxyHost.isNotBlank())
-            connectHost = if (usesProxy && !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
-                tweak.remoteProxyHost
+            connectHost = if (usesProxyTarget && !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
+                tweak.remoteProxyHost.trim()
             } else {
-                server.host
+                server.host.trim()
             }
-            connectPort = if (usesProxy && tweak.remoteProxyPort > 0) {
+            connectPort = if (usesProxyTarget && tweak.remoteProxyPort > 0) {
                 tweak.remoteProxyPort
             } else {
                 serverEffectivePort
             }
         }
 
-        if (tweak.setupMode != SetupMode.DIRECT) {
-            val targetLabel = server.serverType.ifBlank { server.name }
-            onLog(LogLevel.PROTOCOL, "Connecting to: $connectHost : $targetLabel", LogStyle.DEFAULT)
-            onLog(LogLevel.INFO, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
-        }
+        // 1. Start TRP Tunnel Injector Service loopback proxy on 127.0.0.1:8989
+        val injectorPort = startLocalInjectorListener(
+            server = server,
+            tweak = tweak,
+            connectHost = connectHost,
+            connectPort = connectPort,
+            usesProxyTarget = usesProxyTarget,
+            wakeLockAcquired = wakeLockAcquired,
+        )
 
+        val sshUser = server.username.ifBlank { "root" }
+        val sshHost = server.host.ifBlank { connectHost }
+
+        val jsch = JSch()
         jsch.hostKeyRepository = object : HostKeyRepository {
             override fun check(host: String, key: ByteArray): Int {
                 val md5Digest = MessageDigest.getInstance("MD5").digest(key)
                 val fingerprint = md5Digest.joinToString(":") { b -> "%02x".format(b) }
-                val algo = runCatching { HostKey(host, key).type }.getOrDefault("ssh-ed25519")
-                onLog(LogLevel.PROTOCOL, "Finger Print:\n$fingerprint", LogStyle.DEFAULT)
-                onLog(LogLevel.PROTOCOL, "Using Algorithm: $algo", LogStyle.DEFAULT)
-                onLog(LogLevel.INFO, "Authenticating with password", LogStyle.DEFAULT)
+                onLog(LogLevel.PROTOCOL, "Hostkey fingerprint:\n$fingerprint", LogStyle.DEFAULT)
+                onLog(LogLevel.PROTOCOL, "Password auth available", LogStyle.DEFAULT)
+                onLog(LogLevel.INFO, "Authenticate with password", LogStyle.DEFAULT)
+                onLog(LogLevel.INFO, "Username: ${maskSecret(sshUser)}", LogStyle.DEFAULT)
+                onLog(LogLevel.INFO, "Password: ${maskSecret(server.password)}", LogStyle.DEFAULT)
                 return HostKeyRepository.OK
             }
 
@@ -113,89 +137,241 @@ class SshTunnelEngine(
             override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
         }
 
-        val sshSession = jsch.getSession(
-            server.username.ifBlank { "root" },
-            server.host.ifBlank { connectHost },
-            serverEffectivePort,
-        )
+        val sshSession = jsch.getSession(sshUser, sshHost, serverEffectivePort)
+        sshSession.setProxy(ProxyHTTP("127.0.0.1", injectorPort))
         sshSession.setPassword(server.password)
+        sshSession.userInfo = object : UserInfo, UIKeyboardInteractive {
+            override fun getPassphrase(): String? = null
+            override fun getPassword(): String = server.password
+            override fun promptPassword(message: String?): Boolean = true
+            override fun promptPassphrase(message: String?): Boolean = false
+            override fun promptYesNo(message: String?): Boolean = true
+            override fun showMessage(message: String?) = Unit
+            override fun promptKeyboardInteractive(
+                destination: String?,
+                name: String?,
+                instruction: String?,
+                prompt: Array<out String>?,
+                echo: BooleanArray?,
+            ): Array<String> = Array(prompt?.size ?: 0) { server.password }
+        }
+        sshSession.setSocketFactory(object : SocketFactory {
+            override fun createSocket(host: String, port: Int): Socket {
+                return Socket().apply {
+                    tcpNoDelay = true
+                    keepAlive = true
+                    connect(InetSocketAddress(host, port), 12_000)
+                }
+            }
+
+            override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+            override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+        })
         sshSession.setServerAliveInterval(15_000)
         sshSession.setServerAliveCountMax(3)
         sshSession.setConfig(
             Properties().apply {
                 put("StrictHostKeyChecking", "no")
                 put("PreferredAuthentications", "password,keyboard-interactive,publickey")
+                put("compression.s2c", "zlib@openssh.com,zlib,none")
+                put("compression.c2s", "zlib@openssh.com,zlib,none")
+                put("compression_level", "6")
                 put("ConnectTimeout", "12000")
             },
         )
-        sshSession.setSocketFactory(object : SocketFactory {
-            override fun createSocket(host: String, port: Int): Socket {
-                return openProtectedTransportSocket(
-                    targetHost = connectHost,
-                    targetPort = connectPort,
-                    server = server,
-                    tweak = tweak,
-                )
-            }
-
-            override fun getInputStream(socket: Socket): InputStream =
-                socketInputStreams[socket] ?: socket.getInputStream()
-
-            override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
-        })
 
         sshSession.connect(15_000)
         session = sshSession
-        onLog(LogLevel.INFO, "Authenticated", LogStyle.BOLD)
-        onLog(LogLevel.INFO, "Connected", LogStyle.SUCCESS_GREEN)
 
         startLocalSocksProxy(sshSession, localSocksPort)
+        onLog(LogLevel.INFO, "Forward Successful", LogStyle.DEFAULT)
+        onLog(LogLevel.INFO, "Connected", LogStyle.DEFAULT)
     }
 
-    private fun openProtectedTransportSocket(
-        targetHost: String,
-        targetPort: Int,
+    private fun startLocalInjectorListener(
         server: ServerProfile,
         tweak: TweakProfile,
-    ): Socket {
-        val rawSocket = Socket()
-        val protected = vpnService.protect(rawSocket)
-        if (protected) {
-            onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+        connectHost: String,
+        connectPort: Int,
+        usesProxyTarget: Boolean,
+        wakeLockAcquired: Boolean,
+    ): Int {
+        val localhost = InetAddress.getByName("127.0.0.1")
+        val bound = runCatching {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(localhost, PREFERRED_INJECTOR_PORT), 16)
+            }
+        }.getOrElse {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(localhost, 0), 16)
+            }
         }
-        rawSocket.tcpNoDelay = true
-        rawSocket.soTimeout = 15_000
-        rawSocket.connect(InetSocketAddress(targetHost, targetPort), 12_000)
+        injectorServer = bound
+        val boundPort = bound.localPort
 
-        val resolvedSni = tweak.sniHost
-            .trim()
-            .replace("[host]", server.host)
-            .ifBlank { server.host }
+        onLog(LogLevel.PROTOCOL, "<b>Injector Service Start</b>", LogStyle.DEFAULT)
+        onLog(LogLevel.PROTOCOL, "Listening to localport $boundPort", LogStyle.DEFAULT)
+        onLog(LogLevel.PROTOCOL, "Listening for incoming connection", LogStyle.DEFAULT)
+        if (wakeLockAcquired) {
+            onLog(LogLevel.INFO, "Wakelock aquired", LogStyle.DEFAULT)
+        }
+        onLog(LogLevel.PROTOCOL, "Start SSH Tunnel", LogStyle.DEFAULT)
+        onLog(LogLevel.PROTOCOL, "SSH Compression Enabled", LogStyle.DEFAULT)
 
-        return when (tweak.setupMode) {
-            SetupMode.DIRECT -> rawSocket
-
-            SetupMode.HTTP_PAYLOAD -> {
-                injectPayload(rawSocket, server, tweak)
-                rawSocket
+        injectorJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !stopped.get() && !bound.isClosed) {
+                val client = runCatching { bound.accept() }.getOrNull() ?: break
+                launch(Dispatchers.IO) {
+                    handleInjectorClient(
+                        client = client,
+                        server = server,
+                        tweak = tweak,
+                        connectHost = connectHost,
+                        connectPort = connectPort,
+                        usesProxyTarget = usesProxyTarget,
+                    )
+                }
             }
+        }
+        return boundPort
+    }
 
-            SetupMode.SSL_SNI -> {
-                wrapWithSniTls(rawSocket, targetHost, targetPort, resolvedSni)
+    private fun handleInjectorClient(
+        client: Socket,
+        server: ServerProfile,
+        tweak: TweakProfile,
+        connectHost: String,
+        connectPort: Int,
+        usesProxyTarget: Boolean,
+    ) {
+        var upstream: Socket? = null
+        try {
+            client.tcpNoDelay = true
+            client.keepAlive = true
+            client.soTimeout = 0
+
+            val clientIn = client.getInputStream()
+            val clientOut = client.getOutputStream()
+
+            val connectReq = readHttpHeaderBlock(clientIn, maxBytes = 16 * 1024)
+            val requestLine = connectReq.headerText.lineSequence().firstOrNull().orEmpty().trim()
+            val parsedTarget = OpenVpnTransportRelay.parseConnectTarget(connectReq.headerText)
+            val targetHost = parsedTarget?.first?.takeIf { it.isNotBlank() } ?: server.host
+            val targetPort = parsedTarget?.second ?: server.port
+
+            val effectiveServer = server.copy(
+                host = targetHost.ifBlank { server.host },
+                port = targetPort,
+                tcpPort = targetPort,
+            )
+
+            onLog(LogLevel.PROTOCOL, "Selected Server: ${server.name}", LogStyle.DEFAULT)
+            onLog(LogLevel.PROTOCOL, "Tunnel Type > ${resolveSshTunnelType(tweak, usesProxyTarget)}", LogStyle.DEFAULT)
+            val customLabel = if (tweak.isCustom && tweak.customPayload.isNotBlank()) {
+                "Custom Payload Enabled"
+            } else {
+                "Custom Payload Disabled"
             }
+            onLog(LogLevel.PROTOCOL, customLabel, LogStyle.DEFAULT)
 
-            SetupMode.SSL_PAYLOAD -> {
-                val sslSocket = wrapWithSniTls(
-                    rawSocket,
-                    targetHost,
-                    targetPort,
-                    resolvedSni,
+            if (usesProxyTarget || tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) {
+                onLog(
+                    LogLevel.PROTOCOL,
+                    "[Proxy Server]: Connecting to ${maskHost(connectHost)}:$connectPort",
+                    LogStyle.DEFAULT,
                 )
-                injectPayload(sslSocket, server, tweak)
-                sslSocket
             }
 
-            else -> rawSocket
+            val rawSocket = Socket()
+            val isProtected = vpnService.protect(rawSocket)
+            rawSocket.tcpNoDelay = true
+            rawSocket.soTimeout = 15_000
+            rawSocket.connect(InetSocketAddress(connectHost, connectPort), 12_000)
+
+            val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
+            val activeUpstream: Socket = when (tweak.setupMode) {
+                SetupMode.SSL_SNI,
+                SetupMode.SSL_PAYLOAD,
+                -> wrapWithSniTls(rawSocket, connectHost, connectPort, resolvedSni)
+                else -> rawSocket
+            }
+            upstream = activeUpstream
+
+            val hasPayloadToInject = tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
+                tweak.setupMode == SetupMode.SSL_PAYLOAD ||
+                (tweak.setupMode != SetupMode.DIRECT && tweak.setupMode != SetupMode.SSL_SNI && tweak.customPayload.isNotBlank())
+
+            if (hasPayloadToInject) {
+                onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
+                onLog(LogLevel.PROTOCOL, "Auto Replace Enabled", LogStyle.DEFAULT)
+
+                val segments = PayloadFormatter.formatPayloadActions(
+                    template = tweak.customPayload,
+                    server = effectiveServer,
+                    tweak = tweak,
+                    requestLine = requestLine,
+                    fullRequest = connectReq.headerText,
+                )
+                val upOut = activeUpstream.getOutputStream()
+                segments.forEachIndexed { index, seg ->
+                    upOut.write(seg.bytes)
+                    upOut.flush()
+                    if (seg.delayAfterMs > 0L) {
+                        Thread.sleep(seg.delayAfterMs)
+                    } else if (index < segments.lastIndex) {
+                        Thread.sleep(40L)
+                    }
+                }
+
+                val response = readUpstreamHttpOrSshBanner(activeUpstream.getInputStream())
+                if (response.isHttpHeader) {
+                    val statusLine = response.headerText.lineSequence().firstOrNull().orEmpty().trim()
+                    if (statusLine.isNotBlank()) {
+                        onLog(LogLevel.PROTOCOL, "<b>${formatSshStatusLine(statusLine)}</b>", LogStyle.BOLD)
+                    }
+                    val statusCode = OpenVpnTransportRelay.parseHttpStatusCode(statusLine)
+                    if (statusCode != 200) {
+                        onLog(LogLevel.PROTOCOL, "Proxy: Auto Replace Header", LogStyle.DEFAULT)
+                    } else {
+                        onLog(
+                            LogLevel.PROTOCOL,
+                            "Successful - The action requested by the client was successful.",
+                            LogStyle.DEFAULT,
+                        )
+                    }
+                }
+                if (isProtected) {
+                    onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+                }
+                send200Established(clientOut)
+                if (response.trailingBytes.isNotEmpty()) {
+                    clientOut.write(response.trailingBytes)
+                    clientOut.flush()
+                }
+            } else {
+                if (isProtected) {
+                    onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+                }
+                send200Established(clientOut)
+            }
+
+            if (connectReq.trailingBytes.isNotEmpty()) {
+                activeUpstream.getOutputStream().write(connectReq.trailingBytes)
+                activeUpstream.getOutputStream().flush()
+            }
+
+            activeUpstream.soTimeout = 0
+            runCatching { activeUpstream.keepAlive = true }
+            relayBidirectional(client, activeUpstream)
+        } catch (t: Throwable) {
+            if (!stopped.get()) {
+                onLog(LogLevel.WARN, "Injector notice: ${t.message ?: t.javaClass.simpleName}", LogStyle.WARNING)
+            }
+        } finally {
+            runCatching { upstream?.close() }
+            runCatching { client.close() }
         }
     }
 
@@ -205,67 +381,73 @@ class SshTunnelEngine(
         port: Int,
         sni: String,
     ): SSLSocket {
-        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val trustAll = arrayOf<TrustManager>(
+            object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            },
+        )
+        val factory: SSLSocketFactory = SSLContext.getInstance("TLS").apply {
+            init(null, trustAll, SecureRandom())
+        }.socketFactory
+
         val sslSocket = factory.createSocket(rawSocket, host, port, true) as SSLSocket
-        if (sni.isNotBlank()) {
+        if (sni.isNotBlank() && !isNumericIp(sni)) {
+            onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> $sni", LogStyle.DEFAULT)
             val params: SSLParameters = sslSocket.sslParameters
             params.serverNames = listOf(SNIHostName(sni))
             sslSocket.sslParameters = params
-            onLog(LogLevel.PROTOCOL, "TLS SNI handshake using serverName=$sni", LogStyle.DEFAULT)
+        }
+        onLog(
+            LogLevel.PROTOCOL,
+            "Enabled Protocols: ${sslSocket.enabledProtocols.joinToString(", ")}",
+            LogStyle.DEFAULT,
+        )
+        val latch = CountDownLatch(1)
+        sslSocket.addHandshakeCompletedListener { event ->
+            val cipherSuite = event.session?.cipherSuite ?: sslSocket.session.cipherSuite
+            onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
+            onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
+            latch.countDown()
         }
         sslSocket.startHandshake()
+        latch.await(150, TimeUnit.MILLISECONDS)
         return sslSocket
     }
 
-    private fun injectPayload(socket: Socket, server: ServerProfile, tweak: TweakProfile) {
-        val segments = PayloadFormatter.formatPayloadSegments(tweak.customPayload, server, tweak)
-        val totalLen = segments.sumOf { it.size }.coerceIn(24, 96)
-        onLog(LogLevel.PROTOCOL, "Payload: ${"*".repeat(totalLen)}", LogStyle.DEFAULT)
-        onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
+    private fun send200Established(out: OutputStream) {
+        out.write("HTTP/1.0 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+    }
 
-        val out = socket.getOutputStream()
-        segments.forEachIndexed { index, bytes ->
-            out.write(bytes)
-            out.flush()
-            if (index < segments.lastIndex) {
-                Thread.sleep(60)
-            }
+    private fun relayBidirectional(local: Socket, remote: Socket) {
+        val localIn = local.getInputStream()
+        val localOut = local.getOutputStream()
+        val remoteIn = remote.getInputStream()
+        val remoteOut = remote.getOutputStream()
+
+        val upstreamWriter = Thread {
+            copyStream(localIn, remoteOut, bufferSize = 16_384)
+            runCatching { remote.shutdownOutput() }
+        }.apply {
+            isDaemon = true
+            start()
         }
 
-        // Read strictly up to the HTTP header terminator (\r\n\r\n) so we never
-        // consume the upstream SSH-2.0 banner bytes that follow.
-        val pushback = PushbackInputStream(socket.getInputStream(), 64)
-        socketInputStreams[socket] = pushback
+        copyStream(remoteIn, localOut, bufferSize = 32_768)
+        runCatching { local.shutdownOutput() }
+        upstreamWriter.join(500L)
+    }
 
-        val headerBuf = ByteArrayOutputStream()
-        while (headerBuf.size() < 16 * 1024) {
-            val b = pushback.read()
-            if (b == -1) break
-            headerBuf.write(b)
-            val arr = headerBuf.toByteArray()
-            val len = arr.size
-            if (len == 4 && String(arr, Charsets.ISO_8859_1) == "SSH-") {
-                // Direct SSH banner without HTTP header wrapper; restore bytes for JSch.
-                pushback.unread(arr)
-                return
-            }
-            if (len >= 4 &&
-                arr[len - 4] == '\r'.code.toByte() &&
-                arr[len - 3] == '\n'.code.toByte() &&
-                arr[len - 2] == '\r'.code.toByte() &&
-                arr[len - 1] == '\n'.code.toByte()
-            ) {
-                break
-            }
-        }
-
-        val headerText = String(headerBuf.toByteArray(), Charsets.ISO_8859_1)
-        val firstLine = headerText.lineSequence().firstOrNull()?.trim().orEmpty()
-        if (firstLine.startsWith("HTTP/", ignoreCase = true)) {
-            onLog(LogLevel.PROTOCOL, OpenVpnTransportRelay.formatStatusLogLine(firstLine), LogStyle.BOLD)
-            val statusCode = OpenVpnTransportRelay.parseHttpStatusCode(firstLine)
-            if (statusCode !in 100..299 && statusCode != 0) {
-                throw IllegalStateException("Proxy returned $firstLine")
+    private fun copyStream(inp: InputStream, out: OutputStream, bufferSize: Int) {
+        runCatching {
+            val buf = ByteArray(bufferSize)
+            while (!stopped.get()) {
+                val read = inp.read(buf)
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                out.flush()
             }
         }
     }
@@ -278,7 +460,7 @@ class SshTunnelEngine(
         localSocksServer = serverSocket
 
         acceptJob = scope.launch(Dispatchers.IO) {
-            while (isActive && !serverSocket.isClosed) {
+            while (isActive && !stopped.get() && !serverSocket.isClosed) {
                 val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
                 launch(Dispatchers.IO) {
                     handleSocks5Client(client, sshSession)
@@ -378,13 +560,141 @@ class SshTunnelEngine(
         return result
     }
 
-    fun stop() {
+    fun stop(emitStopLogs: Boolean = true) {
+        val wasActive = hasStarted
+        hasStarted = false
+        stopped.set(true)
+        if (wasActive && emitStopLogs) {
+            onLog(LogLevel.PROTOCOL, "<b>InjectorService Stopped</b>", LogStyle.DEFAULT)
+            onLog(LogLevel.INFO, "SSH Stopped", LogStyle.DEFAULT)
+        }
         acceptJob?.cancel()
         acceptJob = null
+        injectorJob?.cancel()
+        injectorJob = null
         runCatching { localSocksServer?.close() }
         localSocksServer = null
+        runCatching { injectorServer?.close() }
+        injectorServer = null
         runCatching { session?.disconnect() }
         session = null
-        socketInputStreams.clear()
+    }
+
+    private data class HttpHeaderRead(
+        val headerText: String,
+        val trailingBytes: ByteArray,
+        val isHttpHeader: Boolean = true,
+    )
+
+    private fun readHttpHeaderBlock(input: InputStream, maxBytes: Int): HttpHeaderRead {
+        val collected = ByteArrayOutputStream()
+        var headerEndIndex = -1
+        while (collected.size() < maxBytes) {
+            val b = input.read()
+            if (b < 0) break
+            collected.write(b)
+            val arr = collected.toByteArray()
+            val len = arr.size
+            if (len >= 4 &&
+                arr[len - 4] == '\r'.code.toByte() &&
+                arr[len - 3] == '\n'.code.toByte() &&
+                arr[len - 2] == '\r'.code.toByte() &&
+                arr[len - 1] == '\n'.code.toByte()
+            ) {
+                headerEndIndex = len
+                break
+            }
+        }
+        val all = collected.toByteArray()
+        return if (headerEndIndex > 0) {
+            HttpHeaderRead(
+                headerText = String(all, 0, headerEndIndex, Charsets.ISO_8859_1),
+                trailingBytes = all.copyOfRange(headerEndIndex, all.size),
+            )
+        } else {
+            HttpHeaderRead(
+                headerText = String(all, Charsets.ISO_8859_1),
+                trailingBytes = ByteArray(0),
+            )
+        }
+    }
+
+    private fun readUpstreamHttpOrSshBanner(input: InputStream): HttpHeaderRead {
+        val collected = ByteArrayOutputStream()
+        var headerEndIndex = -1
+        while (collected.size() < 16 * 1024) {
+            val b = input.read()
+            if (b < 0) break
+            collected.write(b)
+            val arr = collected.toByteArray()
+            val len = arr.size
+            if (len == 4 && String(arr, Charsets.ISO_8859_1) == "SSH-") {
+                return HttpHeaderRead(
+                    headerText = "",
+                    trailingBytes = arr,
+                    isHttpHeader = false,
+                )
+            }
+            if (len >= 4 &&
+                arr[len - 4] == '\r'.code.toByte() &&
+                arr[len - 3] == '\n'.code.toByte() &&
+                arr[len - 2] == '\r'.code.toByte() &&
+                arr[len - 1] == '\n'.code.toByte()
+            ) {
+                headerEndIndex = len
+                break
+            }
+        }
+        val all = collected.toByteArray()
+        return if (headerEndIndex > 0) {
+            HttpHeaderRead(
+                headerText = String(all, 0, headerEndIndex, Charsets.ISO_8859_1),
+                trailingBytes = all.copyOfRange(headerEndIndex, all.size),
+                isHttpHeader = true,
+            )
+        } else {
+            HttpHeaderRead(
+                headerText = String(all, Charsets.ISO_8859_1),
+                trailingBytes = ByteArray(0),
+                isHttpHeader = true,
+            )
+        }
+    }
+
+    companion object {
+        const val PREFERRED_INJECTOR_PORT = 8989
+
+        internal fun maskHost(host: String): String {
+            val len = host.trim().length.coerceIn(8, 14)
+            return "*".repeat(len)
+        }
+
+        internal fun maskSecret(secret: String): String {
+            val len = secret.length.coerceIn(4, 12)
+            return "*".repeat(len)
+        }
+
+        internal fun formatSshStatusLine(statusLine: String): String {
+            val clean = statusLine.trim()
+            return if (clean.startsWith("Status:", ignoreCase = true)) clean else "Status: $clean"
+        }
+
+        internal fun resolveSshTunnelType(tweak: TweakProfile, usesProxy: Boolean): String {
+            return when (tweak.setupMode) {
+                SetupMode.HTTP_PAYLOAD -> if (usesProxy) "HTTP PROXY > PAYLOAD" else "DIRECT > PAYLOAD"
+                SetupMode.SSL_SNI -> "SSL DIRECT"
+                SetupMode.SSL_PAYLOAD -> "SSL + PAYLOAD"
+                SetupMode.DNSTT_UDP, SetupMode.DNSTT_DOH -> "SlowDNS > SSH"
+                SetupMode.DIRECT -> "SSH DIRECT"
+                else -> tweak.tunnelType.ifBlank { tweak.setupMode.displayName }
+            }
+        }
+
+        private fun isNumericIp(host: String): Boolean {
+            val h = host.trim('[', ']')
+            if (h.contains(':')) return true
+            val parts = h.split('.')
+            return parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }
+        }
     }
 }

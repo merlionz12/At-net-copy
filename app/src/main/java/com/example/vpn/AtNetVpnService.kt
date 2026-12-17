@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
@@ -48,6 +49,8 @@ class AtNetVpnService : VpnService() {
     private var openVpnRelay: OpenVpnTransportRelay? = null
     private var nativeTProxyActive: Boolean = false
     private var nativeProcess: Process? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var activeSessionProtocol: ProtocolType? = null
     private var telemetryJob: Job? = null
     private var connectJob: Job? = null
 
@@ -125,6 +128,11 @@ class AtNetVpnService : VpnService() {
             resolveBestServer(servers, selectedTweak)
         } else {
             selectedRawServer
+        }
+
+        activeSessionProtocol = resolvedServer.protocol
+        if (prefs.wakeLockEnabled) {
+            acquireWakeLock()
         }
 
         VpnRuntimeState.updateTelemetry {
@@ -243,6 +251,7 @@ class AtNetVpnService : VpnService() {
                         statusDetail = "Connected (OpenVPN)",
                     )
                 }
+                VpnRuntimeState.emitConnectionNotice(ProtocolType.OPENVPN, ping)
                 promoteToForeground("Connected • OpenVPN")
                 serviceScope.launch {
                     val ipInfo = PublicIpChecker.fetchPublicIp()
@@ -269,12 +278,15 @@ class AtNetVpnService : VpnService() {
             }
         }
 
-        val networkType = IpHunterTool.detectNetworkTransportLabel(applicationContext)
-        VpnRuntimeState.log(LogLevel.INFO, "CONNECTED to $networkType", LogStyle.DEFAULT)
-        val localIp = IpHunterTool.findLanHotspotIp()
-            ?: IpHunterTool.scanLocalInterfaces().firstOrNull { !it.ipAddress.startsWith("10.245.") }?.ipAddress
-        if (!localIp.isNullOrBlank()) {
-            VpnRuntimeState.log(LogLevel.INFO, "Ip Local: $localIp", LogStyle.DEFAULT)
+        val isSshSession = resolvedServer.protocol == ProtocolType.SSH
+        if (!isSshSession) {
+            val networkType = IpHunterTool.detectNetworkTransportLabel(applicationContext)
+            VpnRuntimeState.log(LogLevel.INFO, "CONNECTED to $networkType", LogStyle.DEFAULT)
+            val localIp = IpHunterTool.findLanHotspotIp()
+                ?: IpHunterTool.scanLocalInterfaces().firstOrNull { !it.ipAddress.startsWith("10.245.") }?.ipAddress
+            if (!localIp.isNullOrBlank()) {
+                VpnRuntimeState.log(LogLevel.INFO, "Ip Local: $localIp", LogStyle.DEFAULT)
+            }
         }
 
         val upstreamSocksPort: Int?
@@ -321,8 +333,12 @@ class AtNetVpnService : VpnService() {
             resolvedServer.protocol == ProtocolType.DNSTT ||
             !prefs.udpForwardingEnabled
 
-        VpnRuntimeState.log(LogLevel.INFO, "starting tunnel service", LogStyle.DEFAULT)
-        VpnRuntimeState.log(LogLevel.INFO, "Routes: 0.0.0.0/0", LogStyle.DEFAULT)
+        if (isSshSession) {
+            VpnRuntimeState.log(LogLevel.INFO, "Include Routes: 0.0.0.0/0", LogStyle.DEFAULT)
+        } else {
+            VpnRuntimeState.log(LogLevel.INFO, "starting tunnel service", LogStyle.DEFAULT)
+            VpnRuntimeState.log(LogLevel.INFO, "Routes: 0.0.0.0/0", LogStyle.DEFAULT)
+        }
 
         val tun = establishTunInterface(prefs, useMapDns = useMapDns)
         if (tun == null) {
@@ -355,7 +371,9 @@ class AtNetVpnService : VpnService() {
             return
         }
 
-        if (resolvedServer.protocol == ProtocolType.HYSTERIA2 || resolvedServer.protocol == ProtocolType.V2RAY) {
+        if (isSshSession) {
+            VpnRuntimeState.log(LogLevel.INFO, "AT NET VPN Ready to use:)", LogStyle.SUCCESS_GREEN)
+        } else if (resolvedServer.protocol == ProtocolType.HYSTERIA2 || resolvedServer.protocol == ProtocolType.V2RAY) {
             VpnRuntimeState.log(LogLevel.INFO, "Connected", LogStyle.SUCCESS_GREEN)
         }
         VpnRuntimeState.log(LogLevel.INFO, "tun2socks started", LogStyle.DEFAULT)
@@ -378,6 +396,7 @@ class AtNetVpnService : VpnService() {
                 statusDetail = "Connected",
             )
         }
+        VpnRuntimeState.emitConnectionNotice(resolvedServer.protocol, ping)
         promoteToForeground("Connected • ${resolvedServer.protocol.badgeLabel}")
 
         serviceScope.launch {
@@ -465,7 +484,12 @@ class AtNetVpnService : VpnService() {
                     VpnRuntimeState.log(level, msg, style)
                 }
                 sshEngine = engine
-                engine.start(server, tweak, localSocksPort = socksPort)
+                engine.start(
+                    server = server,
+                    tweak = tweak,
+                    localSocksPort = socksPort,
+                    wakeLockAcquired = prefs.wakeLockEnabled && wakeLock?.isHeld == true,
+                )
                 socksPort
             }
 
@@ -813,27 +837,64 @@ class AtNetVpnService : VpnService() {
                 statusDetail = reason,
             )
         }
-        VpnRuntimeState.log(LogLevel.INFO, "Tunnel closed ($reason)")
+        if (activeSessionProtocol != ProtocolType.SSH) {
+            VpnRuntimeState.log(LogLevel.INFO, "Tunnel closed ($reason)")
+        }
+        activeSessionProtocol = null
         stopSelfSafely()
     }
 
     private fun cleanupActiveTunnel() {
         VpnTetheringProxy.setUpstreamSocksPort(null)
-        if (nativeTProxyActive) {
+        val stoppedProto = activeSessionProtocol
+        val hadTProxy = nativeTProxyActive
+
+        runCatching { sshEngine?.stop(emitStopLogs = true) }
+        sshEngine = null
+
+        if (hadTProxy) {
+            if (stoppedProto == ProtocolType.SSH) {
+                VpnRuntimeState.log(LogLevel.INFO, "Stopping UDP Tunnel", LogStyle.DEFAULT)
+            }
             runCatching { TProxyService.TProxyStopService() }
             nativeTProxyActive = false
+            if (stoppedProto == ProtocolType.SSH) {
+                VpnRuntimeState.log(LogLevel.INFO, "tun2socks stopped", LogStyle.DEFAULT)
+                VpnRuntimeState.log(LogLevel.INFO, "UDP Tunnel stopped", LogStyle.DEFAULT)
+            }
         }
         runCatching { openVpnEngine?.stop() }
         openVpnEngine = null
         runCatching { openVpnRelay?.stop() }
         openVpnRelay = null
-        runCatching { sshEngine?.stop() }
-        sshEngine = null
         runCatching { XrayCoreBridge.stop() }
         runCatching { nativeProcess?.destroy() }
         nativeProcess = null
         runCatching { tunInterface?.close() }
         tunInterface = null
+        releaseWakeLock()
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AtNetVpn::TunnelWakeLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(12 * 60 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
     }
 
     private fun promoteToForeground(statusText: String) {

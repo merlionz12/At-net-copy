@@ -77,9 +77,16 @@ data class VpnTelemetryState(
     val nativeCapabilities: NativeCapabilities = NativeCapabilities(),
 )
 
+data class ConnectionNotice(
+    val id: Long,
+    val protocol: ProtocolType,
+    val latencyMs: Long?,
+)
+
 object VpnRuntimeState {
     private val timeFormat = SimpleDateFormat("hh:mm:ss a", Locale.US)
     private var logCounter = 0L
+    private var noticeCounter = 0L
 
     private val _telemetry = MutableStateFlow(VpnTelemetryState())
     val telemetry: StateFlow<VpnTelemetryState> = _telemetry.asStateFlow()
@@ -87,8 +94,25 @@ object VpnRuntimeState {
     private val _logs = MutableStateFlow<List<VpnLogEntry>>(emptyList())
     val logs: StateFlow<List<VpnLogEntry>> = _logs.asStateFlow()
 
+    private val _connectionNotice = MutableStateFlow<ConnectionNotice?>(null)
+    val connectionNotice: StateFlow<ConnectionNotice?> = _connectionNotice.asStateFlow()
+
     fun updateTelemetry(transform: (VpnTelemetryState) -> VpnTelemetryState) {
         _telemetry.update(transform)
+    }
+
+    fun emitConnectionNotice(protocol: ProtocolType, latencyMs: Long?) {
+        _connectionNotice.value = ConnectionNotice(
+            id = ++noticeCounter,
+            protocol = protocol,
+            latencyMs = latencyMs,
+        )
+    }
+
+    fun consumeConnectionNotice(id: Long) {
+        _connectionNotice.update { current ->
+            if (current?.id == id) null else current
+        }
     }
 
     fun log(

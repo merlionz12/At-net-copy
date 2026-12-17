@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -151,8 +152,10 @@ fun AtNetVpnDashboard(
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
+    val logsSnackbarHostState = remember { SnackbarHostState() }
 
     val tetheringState by viewModel.tetheringState.collectAsStateWithLifecycle()
+    val connectionNotice by viewModel.connectionNotice.collectAsStateWithLifecycle()
 
     var showServerSheet by remember { mutableStateOf(false) }
     var serverSheetInitialFilter by remember { mutableStateOf<ProtocolType?>(null) }
@@ -176,6 +179,22 @@ fun AtNetVpnDashboard(
         val msg = uiState.bannerMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.dismissBanner()
+    }
+
+    LaunchedEffect(connectionNotice) {
+        val notice = connectionNotice ?: return@LaunchedEffect
+        viewModel.consumeConnectionNotice(notice.id)
+        if (notice.protocol == ProtocolType.V2RAY) {
+            val delaySuffix = "${notice.latencyMs ?: 0L}ms"
+            val msg = "V2RAY Connected Success!! $delaySuffix"
+            if (showLogsDialog) {
+                logsSnackbarHostState.showSnackbar(msg)
+            } else {
+                snackbarHostState.showSnackbar(msg)
+            }
+        } else {
+            Toast.makeText(context, "Connected Successfully \uD83D\uDE0D!!", Toast.LENGTH_SHORT).show()
+        }
     }
 
     ModalNavigationDrawer(
@@ -855,6 +874,7 @@ fun AtNetVpnDashboard(
             onRefreshIp = { viewModel.refreshPublicIp() },
             onClearLogs = { viewModel.clearLogs() },
             onDismiss = { showLogsDialog = false },
+            snackbarHostState = logsSnackbarHostState,
         )
     }
 

@@ -10,6 +10,8 @@ import com.example.vpn.InterfaceIpInfo
 import com.example.vpn.IpHunterTool
 import com.example.vpn.NativeBinaryLocator
 import com.example.vpn.OpenVpnManagementEngine
+import com.example.vpn.OpenVpnNetworkSpace
+import com.example.vpn.SshTunnelEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -324,9 +326,20 @@ class ExampleUnitTest {
         )
         val sslConfig = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, sslTweak, localRelayPort = 45678)
         assertTrue(sslConfig.contains("proto tcp-client\n"))
-        assertTrue(sslConfig.contains("remote 127.0.0.1 45678\n"))
-        assertFalse(sslConfig.contains("remote 45.77.10.20"))
-        assertFalse(sslConfig.contains("http-proxy"))
+        assertTrue(sslConfig.contains("remote 45.77.10.20 443\n"))
+        assertTrue(sslConfig.contains("http-proxy 127.0.0.1 45678\n"))
+        assertTrue(sslConfig.contains("http-proxy-retry\n"))
+        assertTrue(sslConfig.contains("connect-retry 1\n"))
+        assertTrue(sslConfig.contains("connect-retry-max 9\n"))
+        assertTrue(sslConfig.contains("tls-cert-profile insecure\n"))
+        assertTrue(
+            OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(
+                server.copy(allowInsecure = false),
+                sslTweak,
+                localRelayPort = 45678,
+            ).contains("tls-cert-profile legacy\n"),
+        )
+        assertFalse(sslConfig.contains("http-retry-max"))
 
         assertEquals(
             "45.77.10.20" to 1194,
@@ -347,8 +360,16 @@ class ExampleUnitTest {
             OpenVpnManagementEngine.cleanMachineLogLine("1700000000.123456 1a Control Channel: TLSv1.3, cipher TLS_AES_256_GCM_SHA384"),
         )
         assertEquals(
-            "TLS Handshake: peer certificate: CN=server",
+            "SSL Handshake: peer certificate: CN=server",
             OpenVpnManagementEngine.formatOpenVpnProtocolMessage("Control Channel: peer certificate: CN=server"),
+        )
+        assertEquals(
+            "Connecting to [****************]:443 (127.0.0.1) via TCPv4-via-HTTP",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage(
+                "Attempting to establish TCP connection with [AF_INET]127.0.0.1:8989 [nonblock]",
+                targetPort = 443,
+                viaHttpProxy = true,
+            ),
         )
         assertEquals(
             "PROTOCOL OPTIONS: cipher AES-128-GCM, peer-id 4",
@@ -441,5 +462,69 @@ class ExampleUnitTest {
 
         assertTrue(OpenVpnManagementEngine.isIpv4Netmask("255.255.255.0"))
         assertFalse(OpenVpnManagementEngine.isIpv4Netmask("10.8.0.13"))
+    }
+
+    @Test
+    fun payloadFormatter_supportsTrpSplitDelayRepeatersAndRotation() {
+        val server = ServerProfile(
+            id = "srv_trp",
+            name = "OVPN Global",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            host = "103.55.10.20",
+            port = 443,
+            tcpPort = 443,
+        )
+        val tweak = TweakProfile(
+            id = "twk_trp",
+            name = "Split Delay",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.HTTP_PAYLOAD,
+            customPayload = "GET / HTTP/1.1[crlf]Host: [rotate=a.example.com;b.example.com][crlf][split_delay]Upgrade: websocket[crlf*2]",
+        )
+
+        val actions1 = PayloadFormatter.formatPayloadActions(tweak.customPayload, server, tweak)
+        val actions2 = PayloadFormatter.formatPayloadActions(tweak.customPayload, server, tweak)
+
+        assertEquals(2, actions1.size)
+        assertEquals(1500L, actions1[0].delayAfterMs)
+        assertEquals(0L, actions1[1].delayAfterMs)
+        assertTrue(String(actions1[1].bytes).endsWith("\r\n\r\n"))
+
+        val sni1 = PayloadFormatter.resolveSniRotation("[rotate=google.com;cloudflare.com]", "fallback.com")
+        val sni2 = PayloadFormatter.resolveSniRotation("[rotate=google.com;cloudflare.com]", "fallback.com")
+        assertTrue(sni1 == "google.com" || sni1 == "cloudflare.com")
+        assertTrue(sni2 == "google.com" || sni2 == "cloudflare.com")
+        assertFalse(sni1 == sni2)
+        assertFalse(String(actions1[0].bytes) == String(actions2[0].bytes))
+    }
+
+    @Test
+    fun openVpnNetworkSpace_splitsDefaultRouteAroundNetGatewayExclusion() {
+        val routes = OpenVpnNetworkSpace.resolvePositiveIpv4Routes(
+            includedRoutes = listOf("0.0.0.0" to 0),
+            excludedRoutes = listOf("103.55.10.20" to 32),
+        )
+        assertTrue(routes.isNotEmpty())
+        assertFalse(routes.contains("0.0.0.0" to 0))
+        assertFalse(routes.contains("103.55.10.20" to 32))
+    }
+
+    @Test
+    fun sshTunnelEngine_formatsTrpMaskingStatusAndTunnelTypes() {
+        assertEquals("***********", SshTunnelEngine.maskHost("example.com"))
+        assertEquals("****", SshTunnelEngine.maskSecret("u1"))
+        assertEquals("Status: HTTP/1.1 101 Switching Protocols", SshTunnelEngine.formatSshStatusLine("HTTP/1.1 101 Switching Protocols"))
+
+        val proxyTweak = TweakProfile(
+            id = "ssh_proxy",
+            name = "WS Payload",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.SSH),
+            setupMode = SetupMode.HTTP_PAYLOAD,
+        )
+        assertEquals("HTTP PROXY > PAYLOAD", SshTunnelEngine.resolveSshTunnelType(proxyTweak, usesProxy = true))
+        assertEquals("DIRECT > PAYLOAD", SshTunnelEngine.resolveSshTunnelType(proxyTweak, usesProxy = false))
     }
 }

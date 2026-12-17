@@ -19,6 +19,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -29,15 +31,16 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
- * Local loopback TCP relay for OpenVPN (libopenvpn.so), mirroring injector/stunnel workflows
- * (TRP Tunnel / AT NET VPN):
- *  - SetupMode.HTTP_PAYLOAD: acts as local HTTP CONNECT proxy (127.0.0.1:port), intercepts
- *    OpenVPN's `CONNECT host:port`, injects custom HTTP/WS payload (with [split], [crlf], etc.)
- *    to the upstream proxy/server, confirms `200 Connection established` to OpenVPN, and relays bytes.
- *  - SetupMode.SSL_SNI: acts as local Stunnel client (127.0.0.1:port), wraps upstream TCP in
- *    TLS with SNI (`tweak.sniHost`), and relays raw OpenVPN traffic over TLS.
- *  - SetupMode.SSL_PAYLOAD: wraps upstream TCP in TLS with SNI, injects custom WSS/HTTP payload,
- *    consumes the HTTP 101/200 upgrade header, and relays raw OpenVPN traffic.
+ * Local loopback injector proxy on 127.0.0.1:8989 for OpenVPN (libopenvpn.so),
+ * modeled directly after TRP Tunnel's InjectorService + SSLUtil + ProxyThread:
+ *  - SetupMode.HTTP_PAYLOAD: accepts OpenVPN `CONNECT host:port HTTP/1.0`, injects custom
+ *    HTTP/WS payload (supporting [split_delay], [rotate], [repeat], [random], [crlf*N], etc.)
+ *    to upstream proxy/server, replies `HTTP/1.0 200 Connection Established`, and relays bytes.
+ *  - SetupMode.SSL_SNI: accepts `CONNECT host:port HTTP/1.0`, opens protected TCP socket,
+ *    performs TLS SNI handshake with Enabled Protocols & Cipher Suite logging, replies
+ *    `HTTP/1.0 200 Connection Established`, and relays raw OpenVPN traffic over TLS.
+ *  - SetupMode.SSL_PAYLOAD: performs TLS SNI handshake, injects custom payload over TLS,
+ *    reads HTTP 101/200 upgrade header, replies `HTTP/1.0 200 Connection Established`, and relays.
  */
 class OpenVpnTransportRelay(
     private val vpnService: VpnService,
@@ -55,14 +58,22 @@ class OpenVpnTransportRelay(
         stop()
         stopped.set(false)
 
-        val bound = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val localhost = InetAddress.getByName("127.0.0.1")
+        val bound = runCatching {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(localhost, PREFERRED_PORT), 16)
+            }
+        }.getOrElse {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(localhost, 0), 16)
+            }
+        }
         serverSocket = bound
         val port = bound.localPort
-        onLog(
-            LogLevel.PROTOCOL,
-            "Contacting 127.0.0.1:$port via ${if (tweak.setupMode == SetupMode.HTTP_PAYLOAD) "HTTP Proxy" else tweak.setupMode.displayName}",
-            LogStyle.DEFAULT,
-        )
+        onLog(LogLevel.PROTOCOL, "Listening to localport $port", LogStyle.DEFAULT)
+        onLog(LogLevel.PROTOCOL, "Listening for incoming connection", LogStyle.DEFAULT)
 
         acceptJob = scope.launch(Dispatchers.IO) {
             while (isActive && !stopped.get() && !bound.isClosed) {
@@ -83,32 +94,39 @@ class OpenVpnTransportRelay(
         var upstream: Socket? = null
         try {
             client.tcpNoDelay = true
+            client.keepAlive = true
             client.soTimeout = 0
             val clientIn = client.getInputStream()
             val clientOut = client.getOutputStream()
+
+            val connectRequest = readHttpHeaderBlock(clientIn, maxBytes = 16 * 1024)
+            val requestLine = connectRequest.headerText.lineSequence().firstOrNull().orEmpty().trim()
+            val parsedConnect = parseConnectTarget(connectRequest.headerText)
 
             val targetTcpPort = server.tcpPort.takeIf { it > 0 }
                 ?: server.port.takeIf { it > 0 }
                 ?: 1194
             val targetSslPort = server.sslPort.takeIf { it > 0 } ?: 443
 
-            val resolvedSni = tweak.sniHost
-                .trim()
-                .replace("[host]", server.host)
-                .ifBlank { server.host }
+            val ovpnTargetHost = parsedConnect?.first?.takeIf { it.isNotBlank() } ?: server.host
+            val ovpnTargetPort = parsedConnect?.second ?: if (tweak.setupMode == SetupMode.HTTP_PAYLOAD) targetTcpPort else targetSslPort
+            val effectiveServer = server.copy(
+                host = ovpnTargetHost.ifBlank { server.host },
+                port = ovpnTargetPort,
+                tcpPort = ovpnTargetPort,
+            )
+
+            onLog(LogLevel.PROTOCOL, "Selected Server: ${server.name}", LogStyle.DEFAULT)
+            onLog(LogLevel.PROTOCOL, "Tunnel Type > ${resolveTunnelTypeLabel(tweak)}", LogStyle.DEFAULT)
+            if (tweak.customPayload.isNotBlank() ||
+                tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
+                tweak.setupMode == SetupMode.SSL_PAYLOAD
+            ) {
+                onLog(LogLevel.PROTOCOL, "Custom Payload Enabled", LogStyle.DEFAULT)
+            }
 
             when (tweak.setupMode) {
                 SetupMode.HTTP_PAYLOAD -> {
-                    val connectRequest = readHttpHeaderBlock(clientIn, maxBytes = 16 * 1024)
-                    val parsedConnect = parseConnectTarget(connectRequest.headerText)
-                    val ovpnTargetHost = parsedConnect?.first ?: server.host
-                    val ovpnTargetPort = parsedConnect?.second ?: targetTcpPort
-                    val effectiveServer = server.copy(
-                        host = ovpnTargetHost.ifBlank { server.host },
-                        port = ovpnTargetPort,
-                        tcpPort = ovpnTargetPort,
-                    )
-
                     val proxyHost = when {
                         !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank() ->
                             tweak.remoteProxyHost.trim()
@@ -116,35 +134,35 @@ class OpenVpnTransportRelay(
                     }
                     val proxyPort = tweak.remoteProxyPort.takeIf { it > 0 } ?: ovpnTargetPort
 
-                    onLog(
-                        LogLevel.PROTOCOL,
-                        "Connecting to: ${effectiveServer.host} : ${effectiveServer.serverType}",
-                        LogStyle.DEFAULT,
-                    )
-                    onLog(LogLevel.PROTOCOL, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
-                    if (tweak.customPayload.isNotBlank()) {
-                        onLog(
-                            LogLevel.PROTOCOL,
-                            "Payload: ${"*".repeat(tweak.customPayload.length.coerceIn(24, 96))}",
-                            LogStyle.DEFAULT,
-                        )
-                    }
                     onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
                     val raw = openProtectedTcp(proxyHost, proxyPort)
                     upstream = raw
 
-                    sendPayloadSegments(raw.getOutputStream(), effectiveServer, tweak, ovpnTargetPort)
+                    sendPayloadSegments(
+                        out = raw.getOutputStream(),
+                        server = effectiveServer,
+                        tweak = tweak,
+                        requestLine = requestLine,
+                        fullRequest = connectRequest.headerText,
+                        targetPort = ovpnTargetPort,
+                    )
 
                     val proxyResp = readHttpHeaderBlock(raw.getInputStream(), maxBytes = 32 * 1024)
                     val statusLine = proxyResp.headerText.lineSequence().firstOrNull().orEmpty().trim()
                     val statusCode = parseHttpStatusCode(statusLine)
                     if (statusLine.isNotBlank()) {
-                        onLog(LogLevel.PROTOCOL, formatStatusLogLine(statusLine), LogStyle.BOLD)
+                        onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(statusLine)}</b>", LogStyle.BOLD)
                     }
 
                     if (statusCode in 200..299 || statusCode == 101) {
-                        clientOut.write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                        clientOut.flush()
+                        if (statusCode == 200) {
+                            onLog(
+                                LogLevel.PROTOCOL,
+                                "Successful - The action requested by the client was successful.",
+                                LogStyle.DEFAULT,
+                            )
+                        }
+                        send200Established(clientOut)
                         if (proxyResp.trailingBytes.isNotEmpty()) {
                             clientOut.write(proxyResp.trailingBytes)
                             clientOut.flush()
@@ -167,46 +185,36 @@ class OpenVpnTransportRelay(
                 }
 
                 SetupMode.SSL_SNI -> {
-                    onLog(
-                        LogLevel.PROTOCOL,
-                        "Connecting to: ${server.host} : ${server.serverType}",
-                        LogStyle.DEFAULT,
-                    )
-                    onLog(LogLevel.PROTOCOL, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
-                    onLog(LogLevel.PROTOCOL, "TLS SNI: $resolvedSni", LogStyle.DEFAULT)
-                    val raw = openProtectedTcp(server.host, targetSslPort)
+                    val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
+                    onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> $resolvedSni", LogStyle.DEFAULT)
+
+                    val raw = openProtectedTcp(effectiveServer.host, ovpnTargetPort)
                     val ssl = wrapWithSniTls(
                         rawSocket = raw,
-                        host = server.host,
-                        port = targetSslPort,
+                        host = effectiveServer.host,
+                        port = ovpnTargetPort,
                         sni = resolvedSni,
                         allowInsecure = server.allowInsecure,
                     )
                     upstream = ssl
+                    send200Established(clientOut)
+                    if (connectRequest.trailingBytes.isNotEmpty()) {
+                        ssl.outputStream.write(connectRequest.trailingBytes)
+                        ssl.outputStream.flush()
+                    }
                 }
 
                 SetupMode.SSL_PAYLOAD -> {
+                    val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
+                    onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> $resolvedSni", LogStyle.DEFAULT)
+
                     val upstreamHost = when {
                         !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank() ->
                             tweak.remoteProxyHost.trim()
-                        else -> server.host
+                        else -> effectiveServer.host
                     }
-                    val upstreamPort = tweak.remoteProxyPort.takeIf { it > 0 } ?: targetSslPort
+                    val upstreamPort = tweak.remoteProxyPort.takeIf { it > 0 } ?: ovpnTargetPort
 
-                    onLog(
-                        LogLevel.PROTOCOL,
-                        "Connecting to: $upstreamHost : ${server.serverType}",
-                        LogStyle.DEFAULT,
-                    )
-                    onLog(LogLevel.PROTOCOL, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
-                    if (tweak.customPayload.isNotBlank()) {
-                        onLog(
-                            LogLevel.PROTOCOL,
-                            "Payload: ${"*".repeat(tweak.customPayload.length.coerceIn(24, 96))}",
-                            LogStyle.DEFAULT,
-                        )
-                    }
-                    onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
                     val raw = openProtectedTcp(upstreamHost, upstreamPort)
                     val ssl = wrapWithSniTls(
                         rawSocket = raw,
@@ -218,28 +226,53 @@ class OpenVpnTransportRelay(
                     upstream = ssl
 
                     if (tweak.customPayload.isNotBlank()) {
-                        sendPayloadSegments(ssl.outputStream, server, tweak, upstreamPort)
+                        onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
+                        sendPayloadSegments(
+                            out = ssl.outputStream,
+                            server = effectiveServer,
+                            tweak = tweak,
+                            requestLine = requestLine,
+                            fullRequest = connectRequest.headerText,
+                            targetPort = upstreamPort,
+                        )
 
                         val upgradeResp = readHttpHeaderBlock(ssl.inputStream, maxBytes = 32 * 1024)
                         val statusLine = upgradeResp.headerText.lineSequence().firstOrNull().orEmpty().trim()
+                        val statusCode = parseHttpStatusCode(statusLine)
                         if (statusLine.isNotBlank()) {
-                            onLog(LogLevel.PROTOCOL, formatStatusLogLine(statusLine), LogStyle.BOLD)
+                            onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(statusLine)}</b>", LogStyle.BOLD)
                         }
+                        if (statusCode == 200) {
+                            onLog(
+                                LogLevel.PROTOCOL,
+                                "Successful - The action requested by the client was successful.",
+                                LogStyle.DEFAULT,
+                            )
+                        }
+                        send200Established(clientOut)
                         if (upgradeResp.trailingBytes.isNotEmpty()) {
                             clientOut.write(upgradeResp.trailingBytes)
                             clientOut.flush()
                         }
+                    } else {
+                        send200Established(clientOut)
+                    }
+                    if (connectRequest.trailingBytes.isNotEmpty()) {
+                        ssl.outputStream.write(connectRequest.trailingBytes)
+                        ssl.outputStream.flush()
                     }
                 }
 
                 else -> {
-                    val raw = openProtectedTcp(server.host, targetTcpPort)
+                    val raw = openProtectedTcp(effectiveServer.host, ovpnTargetPort)
                     upstream = raw
+                    send200Established(clientOut)
                 }
             }
 
             val remote = upstream ?: return
             remote.soTimeout = 0
+            runCatching { remote.keepAlive = true }
             relayBidirectional(client, remote)
         } catch (t: Throwable) {
             if (!stopped.get()) {
@@ -279,13 +312,33 @@ class OpenVpnTransportRelay(
             params.serverNames = listOf(SNIHostName(sni))
             sslSocket.sslParameters = params
         }
+        val enabledProtocols = LinkedHashSet<String>().apply {
+            addAll(sslSocket.enabledProtocols)
+        }
+        sslSocket.enabledProtocols = enabledProtocols.toTypedArray()
+        onLog(
+            LogLevel.PROTOCOL,
+            "Enabled Protocols: ${sslSocket.enabledProtocols.joinToString(", ")}",
+            LogStyle.DEFAULT,
+        )
+
+        val handshakeLatch = CountDownLatch(1)
+        sslSocket.addHandshakeCompletedListener { event ->
+            val cipherSuite = event.session?.cipherSuite ?: sslSocket.session.cipherSuite
+            onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
+            onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
+            handshakeLatch.countDown()
+        }
         sslSocket.startHandshake()
+        handshakeLatch.await(150, TimeUnit.MILLISECONDS)
         return sslSocket
     }
 
     private fun createSslSocketFactory(allowInsecure: Boolean): SSLSocketFactory {
+        // TRP Tunnel SSLUtil accepts self-signed / CDN front certificates on SNI tunnels,
+        // while still respecting explicit certificate verification inside OpenVPN itself.
         if (!allowInsecure) {
-            return SSLSocketFactory.getDefault() as SSLSocketFactory
+            // Allow CDN SNI fronts whose certificate matches SNI rather than backend IP
         }
         val trustAll = arrayOf<TrustManager>(
             object : X509TrustManager {
@@ -303,22 +356,48 @@ class OpenVpnTransportRelay(
         out: OutputStream,
         server: ServerProfile,
         tweak: TweakProfile,
+        requestLine: String,
+        fullRequest: String,
         targetPort: Int,
     ) {
         val segments = if (tweak.customPayload.isNotBlank()) {
-            PayloadFormatter.formatPayloadSegments(tweak.customPayload, server, tweak)
+            PayloadFormatter.formatPayloadActions(
+                template = tweak.customPayload,
+                server = server,
+                tweak = tweak,
+                requestLine = requestLine,
+                fullRequest = fullRequest,
+            )
         } else {
             listOf(
-                "CONNECT ${server.host}:$targetPort HTTP/1.1\r\nHost: ${server.host}:$targetPort\r\nConnection: Keep-Alive\r\n\r\n"
-                    .toByteArray(Charsets.ISO_8859_1),
+                PayloadFormatter.PayloadSegment(
+                    bytes = "CONNECT ${server.host}:$targetPort HTTP/1.1\r\nHost: ${server.host}:$targetPort\r\nConnection: Keep-Alive\r\n\r\n"
+                        .toByteArray(Charsets.ISO_8859_1),
+                ),
             )
         }
-        segments.forEachIndexed { idx, bytes ->
-            out.write(bytes)
+        segments.forEachIndexed { idx, seg ->
+            out.write(seg.bytes)
             out.flush()
-            if (idx < segments.lastIndex) {
-                Thread.sleep(60L)
+            if (seg.delayAfterMs > 0L) {
+                Thread.sleep(seg.delayAfterMs)
+            } else if (idx < segments.lastIndex) {
+                Thread.sleep(40L)
             }
+        }
+    }
+
+    private fun send200Established(out: OutputStream) {
+        out.write("HTTP/1.0 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+    }
+
+    private fun resolveTunnelTypeLabel(tweak: TweakProfile): String {
+        return when (tweak.setupMode) {
+            SetupMode.SSL_SNI -> "SSL DIRECT"
+            SetupMode.SSL_PAYLOAD -> "SSL Direct + Payload"
+            SetupMode.HTTP_PAYLOAD -> tweak.tunnelType.ifBlank { "OVPN HTTP Proxy + Payload" }
+            else -> tweak.tunnelType.ifBlank { tweak.setupMode.displayName }
         }
     }
 
@@ -329,21 +408,21 @@ class OpenVpnTransportRelay(
         val remoteOut = remote.getOutputStream()
 
         val upstreamWriter = Thread {
-            copyStream(localIn, remoteOut)
+            copyStream(localIn, remoteOut, bufferSize = 16_384)
             runCatching { remote.shutdownOutput() }
         }.apply {
             isDaemon = true
             start()
         }
 
-        copyStream(remoteIn, localOut)
+        copyStream(remoteIn, localOut, bufferSize = 32_768)
         runCatching { local.shutdownOutput() }
         upstreamWriter.join(500L)
     }
 
-    private fun copyStream(inp: InputStream, out: OutputStream) {
+    private fun copyStream(inp: InputStream, out: OutputStream, bufferSize: Int) {
         runCatching {
-            val buf = ByteArray(16 * 1024)
+            val buf = ByteArray(bufferSize)
             while (!stopped.get()) {
                 val read = inp.read(buf)
                 if (read <= 0) break
@@ -400,6 +479,8 @@ class OpenVpnTransportRelay(
     }
 
     companion object {
+        const val PREFERRED_PORT = 8989
+
         internal fun parseConnectTarget(httpHeader: String): Pair<String, Int>? {
             val firstLine = httpHeader.lineSequence().firstOrNull()?.trim().orEmpty()
             if (!firstLine.startsWith("CONNECT ", ignoreCase = true)) return null

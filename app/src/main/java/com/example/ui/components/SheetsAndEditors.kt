@@ -53,6 +53,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -69,8 +71,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -515,6 +521,7 @@ fun LogsAndDiagnosticsDialog(
     onRefreshIp: () -> Unit,
     onClearLogs: () -> Unit,
     onDismiss: () -> Unit,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
 ) {
     BackHandler(onBack = onDismiss)
     var showEngineDetails by remember { mutableStateOf(false) }
@@ -542,6 +549,7 @@ fun LogsAndDiagnosticsDialog(
                     contentColor = DarkInkPrimary,
                     tonalElevation = 0.dp,
                 ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
                     Column(modifier = Modifier.fillMaxSize()) {
                         Row(
                             modifier = Modifier
@@ -710,8 +718,11 @@ fun LogsAndDiagnosticsDialog(
                                                     .fillMaxWidth()
                                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                                             ) {
+                                                val formattedLog = remember(log.timestamp, log.message) {
+                                                    buildFormattedLogText(log.timestamp, log.message)
+                                                }
                                                 Text(
-                                                    text = "[${log.timestamp}]: ${log.message}",
+                                                    text = formattedLog,
                                                     fontFamily = JetBrainsMono,
                                                     fontSize = 12.sp,
                                                     fontWeight = weight,
@@ -729,8 +740,46 @@ fun LogsAndDiagnosticsDialog(
                             }
                         }
                     }
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(12.dp),
+                    )
+                    }
                 }
             }
+        }
+    }
+}
+
+internal fun buildFormattedLogText(timestamp: String, message: String): AnnotatedString {
+    return buildAnnotatedString {
+        append("[")
+        append(timestamp)
+        append("]: ")
+        var cursor = 0
+        while (cursor < message.length) {
+            val openIdx = message.indexOf("<b>", startIndex = cursor, ignoreCase = true)
+            if (openIdx < 0) {
+                append(message.substring(cursor).replace("</b>", "", ignoreCase = true))
+                break
+            }
+            if (openIdx > cursor) {
+                append(message.substring(cursor, openIdx).replace("</b>", "", ignoreCase = true))
+            }
+            val contentStart = openIdx + 3
+            val closeIdx = message.indexOf("</b>", startIndex = contentStart, ignoreCase = true)
+            if (closeIdx < 0) {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(message.substring(contentStart))
+                }
+                break
+            }
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                append(message.substring(contentStart, closeIdx))
+            }
+            cursor = closeIdx + 4
         }
     }
 }

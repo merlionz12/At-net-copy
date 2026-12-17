@@ -15,6 +15,7 @@ import com.example.data.repository.AppPreferences
 import com.example.data.repository.ConfigRepository
 import com.example.data.repository.V2rayRoutingMode
 import com.example.vpn.AtNetVpnService
+import com.example.vpn.ConnectionNotice
 import com.example.vpn.ConnectionStatus
 import com.example.vpn.HwidHelper
 import com.example.vpn.InterfaceIpInfo
@@ -80,6 +81,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     val telemetry: StateFlow<VpnTelemetryState> = VpnRuntimeState.telemetry
     val logs: StateFlow<List<VpnLogEntry>> = VpnRuntimeState.logs
     val tetheringState: StateFlow<TetheringState> = VpnTetheringProxy.state
+    val connectionNotice: StateFlow<ConnectionNotice?> = VpnRuntimeState.connectionNotice
+
+    fun consumeConnectionNotice(id: Long) = VpnRuntimeState.consumeConnectionNotice(id)
 
     init {
         loadAll()

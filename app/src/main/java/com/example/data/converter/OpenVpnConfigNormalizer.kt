@@ -99,6 +99,9 @@ object OpenVpnConfigNormalizer {
             "remote-random(?=[A-Za-z0-9\\s<]|$)|" +
             "remote\\s+\\S+|" +
             "ns-cert-type\\s+[A-Za-z0-9-]+|" +
+            "remote-port\\s+\\d+|" +
+            "local-port\\s+\\d+|" +
+            "rport\\s+\\d+|" +
             "port\\s+\\d+|" +
             "data-ciphers-fallback\\s+[A-Za-z0-9:-]+|" +
             "data-ciphers\\s+[A-Za-z0-9:-]+|" +
@@ -115,9 +118,11 @@ object OpenVpnConfigNormalizer {
             "ping-exit\\s+\\d+|" +
             "ping\\s+\\d+|" +
             "keepalive\\s+\\d+\\s+\\d+|" +
+            "connect-retry-max\\s+\\S+|" +
             "connect-retry\\s+\\S+|" +
             "connect-timeout\\s+\\d+|" +
             "redirect-gateway(?:\\s+[a-z0-9-]+)?|" +
+            "redirect-private(?:\\s+[a-z0-9-]+)?|" +
             "setenv-safe\\s+[A-Za-z0-9_]+\\s+\\S+|" +
             "setenv\\s+[A-Za-z0-9_]+\\s+\\S+|" +
             "resolv-retry\\s+\\S+|" +
@@ -136,18 +141,25 @@ object OpenVpnConfigNormalizer {
             "mute-replay-warnings(?=[A-Za-z0-9\\s<]|$)|" +
             "explicit-exit-notify(?:\\s+\\d+)?|" +
             "http-proxy-retry(?=[A-Za-z0-9\\s<]|$)|" +
+            "http-proxy-timeout\\s+\\d+|" +
             "http-proxy-option\\s+\\S+|" +
             "http-proxy\\s+\\S+|" +
             "socks-proxy\\s+\\S+|" +
             "verify-x509-name\\s+\\S+|" +
+            "x509-username-field\\s+\\S+|" +
+            "crl-verify\\s+\\S+|" +
             "reneg-sec\\s+\\d+|" +
+            "tun-mtu-extra\\s+\\d+|" +
             "tun-mtu\\s+\\d+|" +
             "tun-ipv6(?=[A-Za-z0-9\\s<]|$)|" +
             "block-ipv6(?=[A-Za-z0-9\\s<]|$)|" +
-            "mssfix\\s+\\d+|" +
+            "fragment\\s+\\d+|" +
+            "mtu-disc\\s+\\S+|" +
+            "mssfix(?:\\s+\\d+)?|" +
             "sndbuf\\s+\\d+|" +
             "rcvbuf\\s+\\d+|" +
             "float(?=[A-Za-z0-9\\s<]|$)|" +
+            "proto-force\\s+\\S+|" +
             "pull-filter\\s+\\S+|" +
             "pull(?=[A-Za-z0-9\\s<]|$)|" +
             "route-nopull(?=[A-Za-z0-9\\s<]|$)|" +
@@ -162,7 +174,8 @@ object OpenVpnConfigNormalizer {
     )
 
     fun normalizeConfigOrCert(rawInput: String): String {
-        val unified = rawInput
+        val decrypted = PayloadFormatter.decryptTrpConfigIfEncrypted(rawInput)
+        val unified = decrypted
             .replace("\r\n", "\n")
             .replace('\r', '\n')
             .trim()
@@ -403,7 +416,17 @@ object OpenVpnConfigNormalizer {
         "management-query-remote",
         "management-signal",
         "management-forget-disconnect",
+        "management-external-key",
+        "management-log-cache",
+        "management-up-down",
+        "management-client-user",
+        "management-client-group",
         "machine-readable-output",
+        "askpass",
+        "auth-nocache",
+        "suppress-timestamps",
+        "tls-server",
+        "proto-force",
         "win-sys",
         "ip-win32",
         "show-net-up",
@@ -425,12 +448,18 @@ object OpenVpnConfigNormalizer {
     ): String {
         val isSsl = tweak.setupMode == SetupMode.SSL_SNI || tweak.setupMode == SetupMode.SSL_PAYLOAD
         val usesRelay = localRelayPort != null && localRelayPort > 0
-        val usesHttpProxyRelay = usesRelay && tweak.setupMode == SetupMode.HTTP_PAYLOAD
+        val usesHttpProxyRelay = usesRelay && (
+            tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
+                tweak.setupMode == SetupMode.SSL_SNI ||
+                tweak.setupMode == SetupMode.SSL_PAYLOAD
+            )
         val usesDirectLoopbackRelay = usesRelay && !usesHttpProxyRelay
 
         val normalizedRaw = normalizeConfigOrCert(server.ovpnRawContent)
         val embeddedRemote = extractRemoteEndpoint(normalizedRaw)
-        val hasGlobalPort = Regex("(?im)^port\\s+\\d+").containsMatchIn(normalizedRaw)
+        val hasGlobalPort = Regex("(?im)^(?:port|rport)\\s+\\d+").containsMatchIn(normalizedRaw)
+        val protoForceMatch = Regex("(?im)^proto-force\\s+(tcp|udp)\\b").find(normalizedRaw)
+        val forcedProto = protoForceMatch?.groupValues?.getOrNull(1)?.lowercase()
 
         val resolvedTargetHost = server.host.trim()
             .takeIf { it.isNotBlank() && it.lowercase() !in PLACEHOLDER_HOSTS }
@@ -445,10 +474,11 @@ object OpenVpnConfigNormalizer {
             server.port > 0 -> server.port
             else -> 1194
         }
-        val effectiveProto = if (usesRelay || isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD) {
-            "tcp-client"
-        } else {
-            embeddedRemote?.proto ?: "udp"
+        val effectiveProto = when {
+            usesRelay || isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD -> "tcp-client"
+            forcedProto == "tcp" -> "tcp-client"
+            forcedProto == "udp" -> "udp"
+            else -> embeddedRemote?.proto ?: "udp"
         }
 
         val resultLines = mutableListOf<String>()
@@ -515,7 +545,14 @@ object OpenVpnConfigNormalizer {
 
                 val firstWord = trimmed.split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().lowercase()
                 if (firstWord in UNSUPPORTED_ANDROID_PREFIXES) continue
-                if (firstWord == "setenv" && trimmed.contains("block-outside-dns", ignoreCase = true)) continue
+                if (firstWord == "setenv" &&
+                    (trimmed.contains("block-outside-dns", ignoreCase = true) ||
+                        trimmed.contains("IV_GUI_VER", ignoreCase = true) ||
+                        trimmed.contains("IV_OPENVPN_GUI_VERSION", ignoreCase = true))
+                ) {
+                    continue
+                }
+                if (firstWord == "engine" && trimmed.contains("dynamic", ignoreCase = true)) continue
 
                 // OpenVPN 2.6/2.7 compatibility: map legacy ns-cert-type -> remote-cert-tls
                 if (firstWord == "ns-cert-type") {
@@ -549,10 +586,16 @@ object OpenVpnConfigNormalizer {
                     ) {
                         continue
                     }
+                    if (usesHttpProxyRelay && (firstWord == "connect-retry" || firstWord == "connect-retry-max")) {
+                        continue
+                    }
                     if (firstWord == "proto") {
                         resultLines += "proto tcp-client"
                         continue
                     }
+                } else if (forcedProto != null && firstWord == "proto") {
+                    resultLines += if (forcedProto == "tcp") "proto tcp-client" else "proto udp"
+                    continue
                 }
 
                 if (firstWord == "remote") {
@@ -569,13 +612,19 @@ object OpenVpnConfigNormalizer {
                         if (h in PLACEHOLDER_HOSTS && resolvedTargetHost.isNotBlank()) {
                             parts[1] = resolvedTargetHost
                         }
-                        if (parts.size >= 3 && (parts[2] == "[port]" || parts[2] == "{port}")) {
+                        if (isSsl && usesHttpProxyRelay && server.sslPort > 0) {
+                            if (parts.size >= 3) parts[2] = server.sslPort.toString() else parts.add(server.sslPort.toString())
+                        } else if (parts.size >= 3 && (parts[2] == "[port]" || parts[2] == "{port}")) {
                             parts[2] = effectivePort.toString()
                         } else if (parts.size == 2 && !hasGlobalPort) {
                             parts.add(effectivePort.toString())
                         }
                         if (usesRelay && parts.size >= 4 && parts[3].startsWith("udp", ignoreCase = true)) {
                             parts[3] = "tcp-client"
+                        } else if (!usesRelay && forcedProto == "tcp" && parts.size >= 4 && parts[3].startsWith("udp", ignoreCase = true)) {
+                            parts[3] = "tcp-client"
+                        } else if (!usesRelay && forcedProto == "udp" && parts.size >= 4 && parts[3].startsWith("tcp", ignoreCase = true)) {
+                            parts[3] = "udp"
                         }
                         resultLines += parts.joinToString(" ")
                         continue
@@ -620,6 +669,11 @@ object OpenVpnConfigNormalizer {
             resultLines += "providers legacy default"
         }
 
+        // Support 1024-bit RSA & legacy CA/server certificates unless profile overrides tls-cert-profile
+        if (!Regex("(?im)^tls-cert-profile\\s+").containsMatchIn(combinedSoFar)) {
+            resultLines += if (server.allowInsecure) "tls-cert-profile insecure" else "tls-cert-profile legacy"
+        }
+
         // Faster multi-remote failover like OpenVPN Connect when connect-timeout is not set
         val remoteCount = Regex("(?im)^remote\\s+").findAll(combinedSoFar).count()
         if (remoteCount > 1 && !Regex("(?im)^connect-timeout\\s+").containsMatchIn(combinedSoFar)) {
@@ -627,6 +681,10 @@ object OpenVpnConfigNormalizer {
         }
 
         if (usesHttpProxyRelay) {
+            // TRP Tunnel OpenVPNService proxy directives (without OpenVPN3-only http-retry-max)
+            resultLines += "connect-retry 1"
+            resultLines += "connect-retry-max 9"
+            resultLines += "http-proxy-retry"
             resultLines += "http-proxy 127.0.0.1 $localRelayPort"
         } else if (!usesRelay &&
             (tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD)
