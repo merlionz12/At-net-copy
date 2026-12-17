@@ -24,11 +24,21 @@ enum class LogLevel {
     ERROR,
 }
 
+enum class LogStyle {
+    DEFAULT,
+    BOLD,
+    SUCCESS_GREEN,
+    READY_ORANGE,
+    WARNING,
+    ERROR,
+}
+
 data class VpnLogEntry(
     val id: Long,
     val timestamp: String,
     val level: LogLevel,
     val message: String,
+    val style: LogStyle = LogStyle.DEFAULT,
 )
 
 data class BinaryValidationInfo(
@@ -68,7 +78,7 @@ data class VpnTelemetryState(
 )
 
 object VpnRuntimeState {
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val timeFormat = SimpleDateFormat("hh:mm:ss a", Locale.US)
     private var logCounter = 0L
 
     private val _telemetry = MutableStateFlow(VpnTelemetryState())
@@ -81,15 +91,24 @@ object VpnRuntimeState {
         _telemetry.update(transform)
     }
 
-    fun log(level: LogLevel, message: String) {
+    fun log(
+        level: LogLevel,
+        message: String,
+        style: LogStyle = when (level) {
+            LogLevel.ERROR -> LogStyle.ERROR
+            LogLevel.WARN -> LogStyle.WARNING
+            else -> LogStyle.DEFAULT
+        },
+    ) {
         val entry = VpnLogEntry(
             id = ++logCounter,
             timestamp = timeFormat.format(Date()),
             level = level,
             message = message,
+            style = style,
         )
         _logs.update { current ->
-            (current + entry).takeLast(300)
+            (current + entry).takeLast(350)
         }
     }
 

@@ -2,6 +2,8 @@ package com.example.vpn
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +61,21 @@ object IpHunterTool {
                 it.interfaceName.startsWith("rndis") ||
                 it.ipAddress.startsWith("192.168.")
         }?.ipAddress ?: interfaces.firstOrNull { !it.interfaceName.startsWith("tun") }?.ipAddress
+    }
+
+    fun detectNetworkTransportLabel(context: Context): String {
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching "NETWORK"
+            val active = cm.activeNetwork ?: return@runCatching "NETWORK"
+            val caps = cm.getNetworkCapabilities(active) ?: return@runCatching "NETWORK"
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "MOBILE DATA"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+                else -> "NETWORK"
+            }
+        }.getOrDefault("NETWORK")
     }
 
     fun findMatchingPrefix(

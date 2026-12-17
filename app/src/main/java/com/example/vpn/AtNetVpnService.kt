@@ -21,6 +21,7 @@ import com.example.data.model.TweakProfile
 import com.example.data.repository.AppPreferences
 import com.example.data.repository.ConfigRepository
 import com.v2ray.ang.service.TProxyService
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,10 +103,11 @@ class AtNetVpnService : VpnService() {
         prevDown = 0L
 
         val caps = validateAndPublishCapabilities()
-        caps.validations.forEach { info ->
+        caps.validations.filter { !it.isValid }.forEach { info ->
             VpnRuntimeState.log(
-                if (info.isValid) LogLevel.INFO else LogLevel.WARN,
+                LogLevel.WARN,
                 "Binary check [${info.name}]: ${info.detail}",
+                LogStyle.WARNING,
             )
         }
 
@@ -142,10 +144,6 @@ class AtNetVpnService : VpnService() {
                 statusDetail = "Validating & starting ${resolvedServer.protocol.badgeLabel}...",
             )
         }
-        VpnRuntimeState.log(
-            LogLevel.INFO,
-            "Starting ${resolvedServer.protocol.displayName} via '${resolvedServer.name}' + '${selectedTweak.name}'",
-        )
 
         if (resolvedServer.protocol == ProtocolType.OPENVPN) {
             try {
@@ -159,8 +157,8 @@ class AtNetVpnService : VpnService() {
                     SetupMode.SSL_SNI,
                     SetupMode.SSL_PAYLOAD,
                     -> {
-                        val relay = OpenVpnTransportRelay(this, serviceScope) { level, msg ->
-                            VpnRuntimeState.log(level, msg)
+                        val relay = OpenVpnTransportRelay(this, serviceScope) { level, msg, style ->
+                            VpnRuntimeState.log(level, msg, style)
                         }
                         openVpnRelay = relay
                         relay.start(resolvedServer, selectedTweak)
@@ -186,7 +184,7 @@ class AtNetVpnService : VpnService() {
                                     listOf("-pubkey", resolvedServer.publicKey, resolvedServer.nameserverDomain, "127.0.0.1:$dnsttPort"),
                                 "DNSTT-OVPN",
                             )
-                            Thread.sleep(450L)
+                            delay(450L)
                             dnsttPort
                         } else {
                             null
@@ -202,7 +200,7 @@ class AtNetVpnService : VpnService() {
                         totalUp.set(upBytes)
                         totalDown.set(downBytes)
                     },
-                    onLog = { level, msg -> VpnRuntimeState.log(level, msg) },
+                    onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
                 )
                 openVpnEngine = engine
                 val assignedIp = withTimeout(25_000L) {
@@ -222,10 +220,6 @@ class AtNetVpnService : VpnService() {
                         statusDetail = "Connected (OpenVPN)",
                     )
                 }
-                VpnRuntimeState.log(
-                    LogLevel.INFO,
-                    "OpenVPN Connected! TUN=$assignedIp | Management Socket Active",
-                )
                 promoteToForeground("Connected • OpenVPN")
                 serviceScope.launch {
                     val ipInfo = PublicIpChecker.fetchPublicIp()
@@ -239,7 +233,7 @@ class AtNetVpnService : VpnService() {
                 return
             } catch (t: Throwable) {
                 val errMsg = t.message ?: t.javaClass.simpleName
-                VpnRuntimeState.log(LogLevel.ERROR, "OpenVPN startup error: $errMsg")
+                VpnRuntimeState.log(LogLevel.ERROR, "OpenVPN startup error: $errMsg", LogStyle.ERROR)
                 cleanupActiveTunnel()
                 VpnRuntimeState.updateTelemetry {
                     it.copy(
@@ -252,18 +246,36 @@ class AtNetVpnService : VpnService() {
             }
         }
 
-        var upstreamSocksPort: Int? = null
+        val networkType = IpHunterTool.detectNetworkTransportLabel(applicationContext)
+        VpnRuntimeState.log(LogLevel.INFO, "CONNECTED to $networkType", LogStyle.DEFAULT)
+        val localIp = IpHunterTool.findLanHotspotIp()
+            ?: IpHunterTool.scanLocalInterfaces().firstOrNull { !it.ipAddress.startsWith("10.245.") }?.ipAddress
+        if (!localIp.isNullOrBlank()) {
+            VpnRuntimeState.log(LogLevel.INFO, "Ip Local: $localIp", LogStyle.DEFAULT)
+        }
+
+        val upstreamSocksPort: Int?
         try {
             upstreamSocksPort = startProtocolCore(resolvedServer, selectedTweak, prefs, caps)
         } catch (t: Throwable) {
-            VpnRuntimeState.log(
-                LogLevel.WARN,
-                "Protocol core notice: ${t.message ?: t.javaClass.simpleName}. Falling back to protected TUN routing.",
-            )
+            val errMsg = t.message ?: t.javaClass.simpleName
+            VpnRuntimeState.log(LogLevel.ERROR, "Connection error: $errMsg", LogStyle.ERROR)
+            cleanupActiveTunnel()
+            VpnRuntimeState.updateTelemetry {
+                it.copy(
+                    status = ConnectionStatus.ERROR,
+                    statusDetail = errMsg,
+                )
+            }
+            stopSelfSafely()
+            return
         }
         VpnTetheringProxy.setUpstreamSocksPort(upstreamSocksPort)
 
         val useMapDns = resolvedServer.protocol == ProtocolType.SSH && upstreamSocksPort != null
+        VpnRuntimeState.log(LogLevel.INFO, "starting tunnel service", LogStyle.DEFAULT)
+        VpnRuntimeState.log(LogLevel.INFO, "Routes: 0.0.0.0/0", LogStyle.DEFAULT)
+
         val tun = establishTunInterface(prefs, useMapDns = useMapDns)
         if (tun == null) {
             VpnRuntimeState.updateTelemetry {
@@ -272,7 +284,7 @@ class AtNetVpnService : VpnService() {
                     statusDetail = "Failed to establish Android TUN interface",
                 )
             }
-            VpnRuntimeState.log(LogLevel.ERROR, "VpnService.Builder.establish() returned null")
+            VpnRuntimeState.log(LogLevel.ERROR, "VpnService.Builder.establish() returned null", LogStyle.ERROR)
             stopSelfSafely()
             return
         }
@@ -305,6 +317,17 @@ class AtNetVpnService : VpnService() {
             forwarder.start()
         }
 
+        if (resolvedServer.protocol == ProtocolType.HYSTERIA2) {
+            VpnRuntimeState.log(LogLevel.INFO, "Connected", LogStyle.SUCCESS_GREEN)
+        }
+        VpnRuntimeState.log(LogLevel.INFO, "tun2socks started", LogStyle.DEFAULT)
+        if (resolvedServer.protocol == ProtocolType.HYSTERIA2 ||
+            resolvedServer.protocol == ProtocolType.V2RAY ||
+            resolvedServer.protocol == ProtocolType.DNSTT
+        ) {
+            VpnRuntimeState.log(LogLevel.INFO, "pdnsd started", LogStyle.DEFAULT)
+        }
+
         val ping = if (resolvedServer.protocol == ProtocolType.V2RAY) {
             XrayCoreBridge.measureDelay() ?: PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
         } else {
@@ -317,10 +340,6 @@ class AtNetVpnService : VpnService() {
                 statusDetail = "Connected",
             )
         }
-        VpnRuntimeState.log(
-            LogLevel.INFO,
-            "VPN Connected! TUN=10.245.240.101 | NativeTun=$startedNativeTun | DNS=${if (useMapDns) "198.18.0.2 (MapDNS)" else prefs.customDnsPrimary}",
-        )
         promoteToForeground("Connected • ${resolvedServer.protocol.badgeLabel}")
 
         serviceScope.launch {
@@ -329,10 +348,6 @@ class AtNetVpnService : VpnService() {
                 VpnRuntimeState.updateTelemetry {
                     it.copy(publicIp = ipInfo.ip, publicLocation = ipInfo.country)
                 }
-                VpnRuntimeState.log(
-                    LogLevel.INFO,
-                    "External IP verified: ${ipInfo.ip} (${ipInfo.country.ifBlank { "Global" }})",
-                )
             }
         }
 
@@ -357,15 +372,11 @@ class AtNetVpnService : VpnService() {
             )
             val ok = TProxyService.TProxyStartService(configFile.absolutePath, tun.fd)
             nativeTProxyActive = ok
-            if (ok) {
-                VpnRuntimeState.log(
-                    LogLevel.PROTOCOL,
-                    "libhev-socks5-tunnel.so active on tunFd=${tun.fd} -> 127.0.0.1:$socksPort (udp=${if (isTcpOnlySocks) "tcp+mapdns" else "udp"})",
-                )
-            } else {
+            if (!ok) {
                 VpnRuntimeState.log(
                     LogLevel.WARN,
                     "TProxyStartService returned false; falling back to Kotlin TUN forwarder",
+                    LogStyle.WARNING,
                 )
             }
             ok
@@ -373,6 +384,7 @@ class AtNetVpnService : VpnService() {
             VpnRuntimeState.log(
                 LogLevel.WARN,
                 "libhev-socks5-tunnel.so error (${err.message}); falling back to Kotlin TUN forwarder",
+                LogStyle.WARNING,
             )
             false
         }
@@ -408,7 +420,7 @@ class AtNetVpnService : VpnService() {
         return best
     }
 
-    private fun startProtocolCore(
+    private suspend fun startProtocolCore(
         server: ServerProfile,
         tweak: TweakProfile,
         prefs: AppPreferences,
@@ -417,8 +429,8 @@ class AtNetVpnService : VpnService() {
         val socksPort = prefs.v2rayLocalSocksPort.coerceIn(1025, 65530)
         return when (server.protocol) {
             ProtocolType.SSH -> {
-                val engine = SshTunnelEngine(this, serviceScope) { level, msg ->
-                    VpnRuntimeState.log(level, msg)
+                val engine = SshTunnelEngine(this, serviceScope) { level, msg, style ->
+                    VpnRuntimeState.log(level, msg, style)
                 }
                 sshEngine = engine
                 engine.start(server, tweak, localSocksPort = socksPort)
@@ -436,6 +448,7 @@ class AtNetVpnService : VpnService() {
                     VpnRuntimeState.log(
                         LogLevel.WARN,
                         "libv2ray.aar notice (${xrayValidation.detail}); attempting direct core init",
+                        LogStyle.WARNING,
                     )
                 }
                 val baseJson = when {
@@ -462,7 +475,7 @@ class AtNetVpnService : VpnService() {
                 configFile.writeText(finalJson)
 
                 val started = XrayCoreBridge.start(applicationContext, finalJson, tunFd = 0) { msg ->
-                    VpnRuntimeState.log(LogLevel.PROTOCOL, msg)
+                    VpnRuntimeState.log(LogLevel.PROTOCOL, msg, LogStyle.DEFAULT)
                 }
                 if (!started) {
                     throw IllegalStateException("XrayCoreBridge failed to start libv2ray.aar loop")
@@ -471,6 +484,7 @@ class AtNetVpnService : VpnService() {
                 VpnRuntimeState.log(
                     LogLevel.PROTOCOL,
                     "libv2ray.aar ($liveVer) listening on :$socksPort (${finalJson.length}B config)",
+                    LogStyle.DEFAULT,
                 )
                 socksPort
             }
@@ -478,13 +492,49 @@ class AtNetVpnService : VpnService() {
             ProtocolType.HYSTERIA2 -> {
                 val hy2Bin = NativeBinaryLocator.findHysteriaBinary(applicationContext)
                     ?: throw IllegalStateException("libhysteria.so failed ELF/ABI validation")
+                VpnRuntimeState.log(LogLevel.INFO, "Starting UDP", LogStyle.DEFAULT)
+                VpnRuntimeState.log(LogLevel.PROTOCOL, "Starting UDP Hysteria", LogStyle.BOLD)
+
                 val hy2Cfg = buildHysteriaConfigJson(server, tweak, socksPort)
                 val cfgFile = File(filesDir, "active_hysteria2.json")
                 cfgFile.writeText(hy2Cfg)
+
+                val hy2Ready = CompletableDeferred<Result<Unit>>()
                 launchNativeProcess(
-                    listOf(hy2Bin.absolutePath, "client", "-c", cfgFile.absolutePath),
-                    "Hysteria2",
+                    command = listOf(hy2Bin.absolutePath, "client", "-c", cfgFile.absolutePath),
+                    tag = "Hysteria2",
+                    streamRawLogs = false,
+                    onLine = { line ->
+                        val lower = line.lowercase()
+                        when {
+                            lower.contains("failed to connect") ||
+                                lower.contains("authentication failed") ||
+                                lower.contains("fatal") -> {
+                                if (!hy2Ready.isCompleted) {
+                                    hy2Ready.complete(Result.failure(IllegalStateException(line)))
+                                }
+                            }
+                            lower.contains("connected") && !lower.contains("disconnected") -> {
+                                if (!hy2Ready.isCompleted) {
+                                    hy2Ready.complete(Result.success(Unit))
+                                }
+                            }
+                        }
+                    },
+                    onExit = { code ->
+                        if (!hy2Ready.isCompleted) {
+                            hy2Ready.complete(
+                                Result.failure(IllegalStateException("Hysteria2 exited (code $code)")),
+                            )
+                        }
+                    },
                 )
+                withTimeout(12_000L) {
+                    hy2Ready.await().getOrThrow()
+                }
+                VpnRuntimeState.log(LogLevel.PROTOCOL, "UDP Connected Successfully", LogStyle.SUCCESS_GREEN)
+                VpnRuntimeState.log(LogLevel.INFO, "You are ready to go", LogStyle.READY_ORANGE)
+                VpnRuntimeState.log(LogLevel.INFO, "Connected", LogStyle.BOLD)
                 socksPort
             }
 
@@ -513,9 +563,9 @@ class AtNetVpnService : VpnService() {
                         transportFlag +
                         listOf("-pubkey", server.publicKey, server.nameserverDomain, "127.0.0.1:$dnsttForwardPort")
                     launchNativeProcess(cmd, "DNSTT")
-                    Thread.sleep(450L)
-                    val engine = SshTunnelEngine(this, serviceScope) { level, msg ->
-                        VpnRuntimeState.log(level, msg)
+                    delay(450L)
+                    val engine = SshTunnelEngine(this, serviceScope) { level, msg, style ->
+                        VpnRuntimeState.log(level, msg, style)
                     }
                     sshEngine = engine
                     engine.start(
@@ -574,8 +624,16 @@ class AtNetVpnService : VpnService() {
         return root.toString(2)
     }
 
-    private fun launchNativeProcess(command: List<String>, tag: String) {
-        VpnRuntimeState.log(LogLevel.PROTOCOL, "Executing validated $tag binary: ${command.first()}")
+    private fun launchNativeProcess(
+        command: List<String>,
+        tag: String,
+        streamRawLogs: Boolean = true,
+        onLine: ((String) -> Unit)? = null,
+        onExit: ((Int) -> Unit)? = null,
+    ) {
+        if (streamRawLogs) {
+            VpnRuntimeState.log(LogLevel.PROTOCOL, "Executing validated $tag binary: ${command.first()}", LogStyle.DEFAULT)
+        }
         val pb = ProcessBuilder(command).redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
         val process = pb.start()
@@ -583,12 +641,18 @@ class AtNetVpnService : VpnService() {
         serviceScope.launch(Dispatchers.IO) {
             process.inputStream.bufferedReader().useLines { lines ->
                 lines.forEach { line ->
-                    VpnRuntimeState.log(LogLevel.PROTOCOL, "$tag: $line")
+                    onLine?.invoke(line)
+                    if (streamRawLogs) {
+                        VpnRuntimeState.log(LogLevel.PROTOCOL, "$tag: $line", LogStyle.DEFAULT)
+                    }
                 }
             }
             val exitCode = runCatching { process.waitFor() }.getOrNull()
             if (exitCode != null) {
-                VpnRuntimeState.log(LogLevel.WARN, "$tag process exited with code $exitCode")
+                onExit?.invoke(exitCode)
+                if (streamRawLogs || exitCode != 0) {
+                    VpnRuntimeState.log(LogLevel.WARN, "$tag process exited with code $exitCode", LogStyle.WARNING)
+                }
             }
         }
     }

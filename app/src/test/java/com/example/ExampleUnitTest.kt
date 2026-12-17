@@ -318,4 +318,39 @@ class ExampleUnitTest {
         assertEquals(101, com.example.vpn.OpenVpnTransportRelay.parseHttpStatusCode("HTTP/1.1 101 Switching Protocols"))
         assertEquals("10.8.0.0", com.example.vpn.OpenVpnManagementEngine.maskIpv4Network("10.8.0.5", 24))
     }
+
+    @Test
+    fun logFormatters_andRuntimeState_formatAtNetVpnLogsCorrectly() {
+        assertEquals(
+            "Status: 101 (Switching Protocols)",
+            com.example.vpn.OpenVpnTransportRelay.formatStatusLogLine("HTTP/1.1 101 Switching Protocols"),
+        )
+        assertEquals(
+            "Control Channel: TLSv1.3, cipher TLS_AES_256_GCM_SHA384",
+            OpenVpnManagementEngine.cleanMachineLogLine("1700000000.123456 1a Control Channel: TLSv1.3, cipher TLS_AES_256_GCM_SHA384"),
+        )
+        assertEquals(
+            "TLS Handshake: peer certificate: CN=server",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage("Control Channel: peer certificate: CN=server"),
+        )
+        assertEquals(
+            "PROTOCOL OPTIONS: cipher AES-128-GCM, peer-id 4",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage("Data Channel: cipher AES-128-GCM, peer-id 4"),
+        )
+        assertEquals(
+            "OPTIONS: 0 [route] [0.0.0.0]",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage("PUSH: Received control message: 0 [route] [0.0.0.0]"),
+        )
+
+        com.example.vpn.VpnRuntimeState.clearLogs()
+        com.example.vpn.VpnRuntimeState.log(
+            com.example.vpn.LogLevel.PROTOCOL,
+            "UDP Connected Successfully",
+            com.example.vpn.LogStyle.SUCCESS_GREEN,
+        )
+        val logged = com.example.vpn.VpnRuntimeState.logs.value.single()
+        assertEquals("UDP Connected Successfully", logged.message)
+        assertEquals(com.example.vpn.LogStyle.SUCCESS_GREEN, logged.style)
+        assertTrue(Regex("^\\d{2}:\\d{2}:\\d{2} (AM|PM)$").matches(logged.timestamp))
+    }
 }

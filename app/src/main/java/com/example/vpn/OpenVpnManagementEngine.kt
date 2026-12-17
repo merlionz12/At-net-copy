@@ -37,7 +37,7 @@ class OpenVpnManagementEngine(
     private val vpnService: VpnService,
     private val scope: CoroutineScope,
     private val onTrafficBytes: (upBytes: Long, downBytes: Long) -> Unit,
-    private val onLog: (LogLevel, String) -> Unit,
+    private val onLog: (LogLevel, String, LogStyle) -> Unit,
 ) {
     private val stopped = AtomicBoolean(false)
     private var serverSocket: LocalServerSocket? = null
@@ -118,7 +118,7 @@ class OpenVpnManagementEngine(
             ovpnFile.absolutePath,
         )
 
-        onLog(LogLevel.PROTOCOL, "Starting OpenVPN engine (${ovpnExecBinary.name}) via management socket")
+        onLog(LogLevel.PROTOCOL, "Frame=512/2112/512 mssfix-ctrl=1250", LogStyle.DEFAULT)
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = vpnService.applicationInfo.nativeLibraryDir
         val proc = pb.start()
@@ -129,7 +129,10 @@ class OpenVpnManagementEngine(
                 proc.inputStream.bufferedReader().useLines { lines ->
                     lines.forEach { line ->
                         if (!stopped.get() && line.isNotBlank()) {
-                            onLog(LogLevel.PROTOCOL, "OpenVPN: $line")
+                            val cleaned = cleanMachineLogLine(line)
+                            if (cleaned.isNotBlank() && !cleaned.startsWith("MANAGEMENT:")) {
+                                onLog(LogLevel.PROTOCOL, cleaned, LogStyle.DEFAULT)
+                            }
                         }
                     }
                 }
@@ -143,7 +146,7 @@ class OpenVpnManagementEngine(
                 )
             }
             if (!stopped.get() && code != null) {
-                onLog(LogLevel.WARN, "OpenVPN exited with code $code")
+                onLog(LogLevel.WARN, "OpenVPN exited with code $code", LogStyle.WARNING)
             }
         }
 
@@ -187,7 +190,7 @@ class OpenVpnManagementEngine(
             }
         } catch (t: Throwable) {
             if (!stopped.get()) {
-                onLog(LogLevel.WARN, "OpenVPN mgmt loop notice: ${t.message ?: t.javaClass.simpleName}")
+                onLog(LogLevel.WARN, "OpenVPN mgmt loop notice: ${t.message ?: t.javaClass.simpleName}", LogStyle.WARNING)
                 if (!tunReady.isCompleted) {
                     tunReady.complete(Result.failure(t))
                 }
@@ -258,7 +261,7 @@ class OpenVpnManagementEngine(
 
             "STATE" -> {
                 val parts = arg.split(",", limit = 3)
-                val stateName = parts.getOrNull(1).orEmpty()
+                val stateName = parts.getOrNull(1).orEmpty().trim()
                 val detail = parts.getOrNull(2).orEmpty().trim(',')
                 if (stateName == "WAIT" || stateName == "RECONNECTING") {
                     dnsServers.clear()
@@ -266,29 +269,64 @@ class OpenVpnManagementEngine(
                     ipv4Routes.clear()
                     ipv6Routes.clear()
                 }
-                if (stateName.isNotBlank()) {
-                    onLog(LogLevel.PROTOCOL, "OpenVPN state: $stateName ${if (detail.isNotBlank()) "($detail)" else ""}")
+                when (stateName) {
+                    "" -> Unit
+                    "RESOLVE" -> {
+                        onLog(LogLevel.PROTOCOL, "RESOLVE", LogStyle.DEFAULT)
+                        if (activeRelayPort != null && tweak.setupMode == SetupMode.HTTP_PAYLOAD) {
+                            onLog(LogLevel.PROTOCOL, "WAIT_PROXY", LogStyle.DEFAULT)
+                        }
+                    }
+                    "ASSIGN_IP" -> onLog(LogLevel.INFO, "ASSIGN_IP", LogStyle.SUCCESS_GREEN)
+                    "CONNECTED" -> {
+                        onLog(LogLevel.INFO, "Session is ACTIVE", LogStyle.SUCCESS_GREEN)
+                        onLog(LogLevel.INFO, "Connected", LogStyle.SUCCESS_GREEN)
+                    }
+                    "RECONNECTING" -> {
+                        val suffix = if (detail.isNotBlank()) " ($detail)" else ""
+                        onLog(LogLevel.WARN, "RECONNECTING$suffix", LogStyle.READY_ORANGE)
+                    }
+                    else -> {
+                        val lineText = if (detail.isNotBlank() && stateName !in setOf("WAIT", "CONNECTING", "GET_CONFIG")) {
+                            "$stateName ($detail)"
+                        } else {
+                            stateName
+                        }
+                        onLog(LogLevel.PROTOCOL, lineText, LogStyle.DEFAULT)
+                    }
                 }
             }
 
             "LOG" -> {
                 val parts = arg.split(",", limit = 4)
                 val levelFlag = parts.getOrNull(1).orEmpty()
-                val msg = parts.getOrNull(3).orEmpty()
-                if (msg.isNotBlank() && !msg.startsWith("MANAGEMENT: CMD")) {
+                val rawMsg = parts.getOrNull(3).orEmpty().trim()
+                if (rawMsg.isNotBlank() &&
+                    !rawMsg.startsWith("MANAGEMENT:") &&
+                    !rawMsg.startsWith("PROTECTFD:")
+                ) {
                     val lvl = when (levelFlag) {
                         "F", "N" -> LogLevel.ERROR
                         "W" -> LogLevel.WARN
                         else -> LogLevel.PROTOCOL
                     }
-                    onLog(lvl, "OpenVPN: $msg")
+                    val style = when (lvl) {
+                        LogLevel.ERROR -> LogStyle.ERROR
+                        LogLevel.WARN -> LogStyle.WARNING
+                        else -> LogStyle.DEFAULT
+                    }
+                    if (rawMsg.contains("PUSH_REQUEST")) {
+                        onLog(LogLevel.PROTOCOL, "Sending PUSH_REQUEST to server...", LogStyle.DEFAULT)
+                    }
+                    val formatted = formatOpenVpnProtocolMessage(rawMsg)
+                    onLog(lvl, formatted, style)
                     if (!tunReady.isCompleted && (
-                            msg.contains("Options error:", ignoreCase = true) ||
-                                msg.contains("AUTH_FAILED", ignoreCase = true) ||
-                                msg.contains("FATAL:", ignoreCase = true)
+                            rawMsg.contains("Options error:", ignoreCase = true) ||
+                                rawMsg.contains("AUTH_FAILED", ignoreCase = true) ||
+                                rawMsg.contains("FATAL:", ignoreCase = true)
                             )
                     ) {
-                        tunReady.complete(Result.failure(IllegalStateException(msg)))
+                        tunReady.complete(Result.failure(IllegalStateException(rawMsg)))
                     }
                 }
             }
@@ -300,7 +338,7 @@ class OpenVpnManagementEngine(
     private fun handlePasswordPrompt(argument: String, server: ServerProfile) {
         if (argument.startsWith("Auth-Token:") || argument.startsWith("Verification Failed")) {
             if (argument.startsWith("Verification Failed")) {
-                onLog(LogLevel.ERROR, "OpenVPN auth failed: $argument")
+                onLog(LogLevel.ERROR, "OpenVPN auth failed: $argument", LogStyle.ERROR)
                 if (!tunReady.isCompleted) {
                     tunReady.complete(
                         Result.failure(IllegalStateException("OpenVPN authentication failed (check username/password)")),
@@ -318,6 +356,7 @@ class OpenVpnManagementEngine(
         val pass = server.password
         when (needed) {
             "Auth" -> {
+                onLog(LogLevel.PROTOCOL, "Creds: Username/Password", LogStyle.DEFAULT)
                 if (user.isNotBlank()) {
                     sendCommand("username 'Auth' ${escapeOpenVpnToken(user)}\n")
                 }
@@ -394,11 +433,19 @@ class OpenVpnManagementEngine(
                 status = "open"
             }
             "OPENTUN" -> {
+                onLog(LogLevel.INFO, "starting tunnel service", LogStyle.DEFAULT)
+                val routeSummary = if (ipv4Routes.isEmpty()) {
+                    "0.0.0.0/0"
+                } else {
+                    ipv4Routes.distinct().joinToString(", ") { "${it.first}/${it.second}" }
+                }
+                onLog(LogLevel.INFO, "Routes: $routeSummary", LogStyle.DEFAULT)
                 val tunPfd = buildAndEstablishTun(prefs)
                 if (tunPfd != null) {
                     val sent = sendTunFileDescriptor("needok 'OPENTUN' ok\n", tunPfd)
                     if (sent) {
                         val ip = localIpv4 ?: "10.8.0.2"
+                        onLog(LogLevel.INFO, "OpenVPN TUN active ($ip)", LogStyle.DEFAULT)
                         if (!tunReady.isCompleted) {
                             tunReady.complete(Result.success(ip))
                         }
@@ -473,7 +520,7 @@ class OpenVpnManagementEngine(
             runCatching { pfd.close() }
             sent
         } catch (t: Throwable) {
-            onLog(LogLevel.ERROR, "Failed passing TUN fd to OpenVPN: ${t.message}")
+            onLog(LogLevel.ERROR, "Failed passing TUN fd to OpenVPN: ${t.message}", LogStyle.ERROR)
             runCatching { pfd.close() }
             false
         }
@@ -483,8 +530,10 @@ class OpenVpnManagementEngine(
         runCatching {
             ParcelFileDescriptor.dup(fd).use { duped ->
                 val ok = vpnService.protect(duped.fd)
-                if (!ok) {
-                    onLog(LogLevel.WARN, "OpenVPN VpnService.protect(${duped.fd}) returned false")
+                if (ok) {
+                    onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+                } else {
+                    onLog(LogLevel.WARN, "OpenVPN VpnService.protect(${duped.fd}) returned false", LogStyle.WARNING)
                 }
             }
         }
@@ -527,6 +576,24 @@ class OpenVpnManagementEngine(
             localRelayPort: Int? = null,
         ): String =
             OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak, localRelayPort)
+
+        internal fun cleanMachineLogLine(raw: String): String {
+            // Strip `--machine-readable-output` epoch/flag prefix like `1700000000.123456 1a `
+            val match = Regex("^\\d+\\.\\d+\\s+[0-9a-fA-F]+\\s+(.*)$").matchEntire(raw.trim())
+            return (match?.groupValues?.getOrNull(1) ?: raw).trim()
+        }
+
+        internal fun formatOpenVpnProtocolMessage(msg: String): String = when {
+            msg.startsWith("Control Channel:", ignoreCase = true) ->
+                "TLS Handshake: ${msg.substringAfter(':').trim()}"
+            msg.startsWith("Data Channel:", ignoreCase = true) ->
+                "PROTOCOL OPTIONS: ${msg.substringAfter(':').trim()}"
+            msg.startsWith("PUSH: Received control message:", ignoreCase = true) ->
+                "OPTIONS: ${msg.substringAfter("Received control message:").trim()}"
+            msg.startsWith("OPTIONS IMPORT:", ignoreCase = true) ->
+                "OPTIONS: ${msg.substringAfter(':').trim()}"
+            else -> msg
+        }
 
         fun escapeOpenVpnToken(raw: String): String {
             val escaped = raw

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,6 +32,8 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
@@ -56,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,7 +83,7 @@ import com.example.ui.InstalledAppItem
 import com.example.ui.theme.DarkInkPrimary
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
-import com.example.vpn.LogLevel
+import com.example.vpn.LogStyle
 import com.example.vpn.NativeCapabilities
 import com.example.vpn.VpnLogEntry
 
@@ -513,6 +517,15 @@ fun LogsAndDiagnosticsDialog(
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
+    var showEngineDetails by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(logs.size) {
+        if (logs.isNotEmpty()) {
+            listState.animateScrollToItem(logs.lastIndex)
+        }
+    }
+
     MyApplicationTheme(darkTheme = true) {
         Dialog(
             onDismissRequest = onDismiss,
@@ -529,145 +542,189 @@ fun LogsAndDiagnosticsDialog(
                     contentColor = DarkInkPrimary,
                     tonalElevation = 0.dp,
                 ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                    Text(
-                        text = "Tunnel Logs & Protocol Engines",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = onClearLogs) {
-                        Text("CLEAR")
-                    }
-                }
-                HorizontalDivider()
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                Icons.Rounded.Public,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Public IP Check", style = MaterialTheme.typography.labelMedium)
-                                Text(
-                                    text = if (publicLocation.isNotBlank()) "$publicIp ($publicLocation)" else publicIp,
-                                    fontFamily = JetBrainsMono,
-                                    fontWeight = FontWeight.Bold,
-                                )
+                            IconButton(onClick = onDismiss) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                             }
-                            IconButton(onClick = onRefreshIp) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Public IP")
+                            Text(
+                                text = "AT NET VPN • Logs",
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onClearLogs) {
+                                Text("CLEAR")
                             }
                         }
-                    }
+                        HorizontalDivider()
 
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    ) {
                         Column(
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .fillMaxSize()
                                 .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Text(
-                                text = "Native Engine Validation (ELF / ABI / AAR)",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            EngineBadgeRow("SSH2 (mwiede/JSch)", true, "Built-in • Active")
-                            if (nativeCaps.validations.isNotEmpty()) {
-                                nativeCaps.validations.forEach { info ->
-                                    EngineBadgeRow(
-                                        label = info.name,
-                                        ready = info.isValid,
-                                        fallbackNote = info.detail,
-                                    )
-                                }
-                            } else {
-                                EngineBadgeRow("libhev-socks5-tunnel.so", nativeCaps.hasHevSocks5Tunnel, "Validating...")
-                                EngineBadgeRow("libv2ray.aar (Xray)", nativeCaps.hasXrayAar, "Validating...")
-                                EngineBadgeRow("libhysteria.so (Hysteria 2)", nativeCaps.hasHysteria2, "Validating...")
-                                EngineBadgeRow("libdnstt.so (DNSTT)", nativeCaps.hasDnstt, "Validating...")
-                                EngineBadgeRow("libovpnexec.so (OpenVPN)", nativeCaps.hasOpenVpn, "Validating...")
-                            }
-                        }
-                    }
-
-                    Text("Live Tunnel Logs", style = MaterialTheme.typography.titleMedium)
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color(0xFF0E1712),
-                    ) {
-                        if (logs.isEmpty()) {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center,
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                             ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Icon(
-                                        Icons.Rounded.Terminal,
+                                        Icons.Rounded.Public,
                                         contentDescription = null,
-                                        tint = Color(0xFF7CA388),
-                                        modifier = Modifier.size(32.dp),
+                                        tint = MaterialTheme.colorScheme.primary,
                                     )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        text = "Tap Start to stream live protocol logs",
-                                        color = Color(0xFF7CA388),
-                                        fontFamily = JetBrainsMono,
-                                        fontSize = 12.sp,
-                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Public IP Check", style = MaterialTheme.typography.labelMedium)
+                                        Text(
+                                            text = if (publicLocation.isNotBlank()) "$publicIp ($publicLocation)" else publicIp,
+                                            fontFamily = JetBrainsMono,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                    IconButton(onClick = onRefreshIp) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Public IP")
+                                    }
                                 }
                             }
-                        } else {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { showEngineDetails = !showEngineDetails },
                             ) {
-                                items(logs, key = { it.id }) { log ->
-                                    val color = when (log.level) {
-                                        LogLevel.ERROR -> Color(0xFFFF7A7A)
-                                        LogLevel.WARN -> Color(0xFFFFCF66)
-                                        LogLevel.PROTOCOL -> Color(0xFF6EF397)
-                                        LogLevel.INFO -> Color(0xFFD5E6DA)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    val readyCount = nativeCaps.validations.count { it.isValid }
+                                    val totalCount = nativeCaps.validations.size
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Native Engine Validation (ELF / ABI / AAR)",
+                                                style = MaterialTheme.typography.titleSmall,
+                                            )
+                                            Text(
+                                                text = if (totalCount > 0) {
+                                                    "SSH2 + $readyCount/$totalCount native cores ready"
+                                                } else {
+                                                    "Validating native protocol cores..."
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = Color(0xFF8AA895),
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = if (showEngineDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                            contentDescription = "Toggle Engine Details",
+                                        )
                                     }
-                                    Text(
-                                        text = "[${log.timestamp}] ${log.message}",
-                                        fontFamily = JetBrainsMono,
-                                        fontSize = 11.sp,
-                                        lineHeight = 15.sp,
-                                        color = color,
-                                    )
+                                    if (showEngineDetails) {
+                                        HorizontalDivider(color = Color(0xFF233228))
+                                        EngineBadgeRow("SSH2 (mwiede/JSch)", true, "Built-in • Active")
+                                        if (nativeCaps.validations.isNotEmpty()) {
+                                            nativeCaps.validations.forEach { info ->
+                                                EngineBadgeRow(
+                                                    label = info.name,
+                                                    ready = info.isValid,
+                                                    fallbackNote = info.detail,
+                                                )
+                                            }
+                                        } else {
+                                            EngineBadgeRow("libhev-socks5-tunnel.so", nativeCaps.hasHevSocks5Tunnel, "Validating...")
+                                            EngineBadgeRow("libv2ray.aar (Xray)", nativeCaps.hasXrayAar, "Validating...")
+                                            EngineBadgeRow("libhysteria.so (Hysteria 2)", nativeCaps.hasHysteria2, "Validating...")
+                                            EngineBadgeRow("libdnstt.so (DNSTT)", nativeCaps.hasDnstt, "Validating...")
+                                            EngineBadgeRow("libovpnexec.so (OpenVPN)", nativeCaps.hasOpenVpn, "Validating...")
+                                        }
+                                    }
+                                }
+                            }
+
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFF0E1712),
+                            ) {
+                                if (logs.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Icon(
+                                                Icons.Rounded.Terminal,
+                                                contentDescription = null,
+                                                tint = Color(0xFF7CA388),
+                                                modifier = Modifier.size(32.dp),
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                text = "Tap Start to stream live protocol logs",
+                                                color = Color(0xFF7CA388),
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 12.sp,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    LazyColumn(
+                                        state = listState,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = PaddingValues(vertical = 4.dp),
+                                    ) {
+                                        items(logs, key = { it.id }) { log ->
+                                            val (textColor, weight) = when (log.style) {
+                                                LogStyle.BOLD -> Color(0xFFF0F7F2) to FontWeight.Bold
+                                                LogStyle.SUCCESS_GREEN -> Color(0xFF2EE65E) to FontWeight.Bold
+                                                LogStyle.READY_ORANGE -> Color(0xFFFF9E2C) to FontWeight.Bold
+                                                LogStyle.WARNING -> Color(0xFFFFCF66) to FontWeight.Normal
+                                                LogStyle.ERROR -> Color(0xFFFF7A7A) to FontWeight.Medium
+                                                LogStyle.DEFAULT -> Color(0xFFD5E6DA) to FontWeight.Normal
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            ) {
+                                                Text(
+                                                    text = "[${log.timestamp}]: ${log.message}",
+                                                    fontFamily = JetBrainsMono,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = weight,
+                                                    lineHeight = 16.sp,
+                                                    color = textColor,
+                                                )
+                                            }
+                                            HorizontalDivider(
+                                                thickness = 0.6.dp,
+                                                color = Color(0xFF1F2D24),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -675,9 +732,7 @@ fun LogsAndDiagnosticsDialog(
                 }
             }
         }
-            }
     }
-}
 }
 
 @Composable
