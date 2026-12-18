@@ -199,6 +199,14 @@ class AtNetVpnService : VpnService() {
         }
 
         activeSessionProtocol = resolvedServer.protocol
+        VpnRuntimeState.setSensitiveTerms(
+            listOf(
+                selectedTweak.sniHost,
+                selectedTweak.wsHost,
+                selectedTweak.customPayload,
+                resolvedServer.host.takeIf { selectedTweak.sniHost.contains("[host]") }.orEmpty(),
+            ),
+        )
         if (prefs.wakeLockEnabled) {
             acquireWakeLock()
         }
@@ -831,7 +839,7 @@ class AtNetVpnService : VpnService() {
         onExit: ((Int) -> Unit)? = null,
     ) {
         if (streamRawLogs) {
-            VpnRuntimeState.log(LogLevel.PROTOCOL, "Executing validated $tag binary: ${command.first()}", LogStyle.DEFAULT)
+            VpnRuntimeState.log(LogLevel.PROTOCOL, "Starting $tag tunnel engine", LogStyle.DEFAULT)
         }
         val pb = ProcessBuilder(command).redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
@@ -981,6 +989,7 @@ class AtNetVpnService : VpnService() {
         runCatching { tunInterface?.close() }
         tunInterface = null
         releaseWakeLock()
+        VpnRuntimeState.clearSensitiveTerms()
     }
 
     private fun acquireWakeLock() {

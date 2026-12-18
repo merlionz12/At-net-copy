@@ -13,6 +13,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.VpnViewModel
@@ -32,11 +35,15 @@ class MainActivity : ComponentActivity() {
                 val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
                 val logs by viewModel.logs.collectAsStateWithLifecycle()
 
+                var connectCancelledTick by remember { mutableIntStateOf(0) }
+
                 val vpnPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartActivityForResult(),
                 ) { result ->
                     if (result.resultCode == Activity.RESULT_OK) {
                         viewModel.startVpnService()
+                    } else {
+                        connectCancelledTick++
                     }
                 }
 
@@ -75,6 +82,7 @@ class MainActivity : ComponentActivity() {
                     telemetry = telemetry,
                     logs = logs,
                     viewModel = viewModel,
+                    connectCancelledTick = connectCancelledTick,
                     onRequestConnect = triggerConnect,
                     onRequestDisconnect = { viewModel.stopVpnService() },
                     onExitApp = {

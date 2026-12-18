@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -11,6 +12,10 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -116,6 +121,7 @@ import com.example.ui.components.ServerSelectorSheet
 import com.example.ui.components.ServerStatusDialog
 import com.example.ui.components.SettingsAndSplitTunnelDialog
 import com.example.ui.components.TetheringDialog
+import com.example.ui.components.Traffic3DGraphBackdrop
 import com.example.ui.components.TweakSelectorSheet
 import com.example.ui.components.UpdateNotesDialog
 import com.example.ui.components.V2raySettingsDialog
@@ -144,6 +150,7 @@ fun AtNetVpnDashboard(
     telemetry: VpnTelemetryState,
     logs: List<VpnLogEntry>,
     viewModel: VpnViewModel,
+    connectCancelledTick: Int = 0,
     onRequestConnect: () -> Unit,
     onRequestDisconnect: () -> Unit,
     onExitApp: () -> Unit,
@@ -174,6 +181,38 @@ fun AtNetVpnDashboard(
     var showClearDataDialog by remember { mutableStateOf(false) }
     var showAddingTimeDialog by remember { mutableStateOf(false) }
     var showPublicIpInsteadOfTunnel by remember { mutableStateOf(false) }
+    var hideLogoOnConnect by remember { mutableStateOf(false) }
+    var downHistory by remember { mutableStateOf(List(14) { 0L }) }
+    var upHistory by remember { mutableStateOf(List(14) { 0L }) }
+
+    LaunchedEffect(connectCancelledTick) {
+        if (connectCancelledTick > 0) {
+            hideLogoOnConnect = false
+        }
+    }
+
+    LaunchedEffect(telemetry.status) {
+        when (telemetry.status) {
+            ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR -> {
+                hideLogoOnConnect = false
+                downHistory = List(14) { 0L }
+                upHistory = List(14) { 0L }
+            }
+            ConnectionStatus.CONNECTING,
+            ConnectionStatus.CONNECTED,
+            ConnectionStatus.DISCONNECTING,
+            -> {
+                hideLogoOnConnect = true
+            }
+        }
+    }
+
+    LaunchedEffect(telemetry.durationSeconds, telemetry.downSpeedBps, telemetry.upSpeedBps, telemetry.status) {
+        if (telemetry.status == ConnectionStatus.CONNECTED) {
+            downHistory = (downHistory.drop(1) + telemetry.downSpeedBps)
+            upHistory = (upHistory.drop(1) + telemetry.upSpeedBps)
+        }
+    }
 
     LaunchedEffect(uiState.bannerMessage) {
         val msg = uiState.bannerMessage ?: return@LaunchedEffect
@@ -437,14 +476,31 @@ fun AtNetVpnDashboard(
                         }
                     }
 
-                    // World Map + Emblem + Build 1.4 Pill
+                    // World Map + 3D Telemetry Graph + Emblem + Build 1.4 Pill
+                    val shouldHideLogo = hideLogoOnConnect ||
+                        telemetry.status == ConnectionStatus.CONNECTING ||
+                        telemetry.status == ConnectionStatus.CONNECTED ||
+                        telemetry.status == ConnectionStatus.DISCONNECTING
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(148.dp),
+                            .height(156.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        WorldMapBackdrop(modifier = Modifier.fillMaxSize())
+                        WorldMapBackdrop(
+                            modifier = Modifier.fillMaxSize(),
+                            dotColor = Color(0xFFE0E8E2).copy(alpha = 0.45f),
+                        )
+
+                        Traffic3DGraphBackdrop(
+                            downSamples = downHistory,
+                            upSamples = upHistory,
+                            isConnected = telemetry.status == ConnectionStatus.CONNECTED,
+                            isConnecting = telemetry.status == ConnectionStatus.CONNECTING,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("hero_3d_graph"),
+                        )
 
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -462,10 +518,38 @@ fun AtNetVpnDashboard(
                             )
                         }
 
-                        AtNetEmblem(
-                            size = 116.dp,
-                            isConnected = telemetry.status == ConnectionStatus.CONNECTED,
-                        )
+                        if (shouldHideLogo) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.4f)),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp),
+                            ) {
+                                Text(
+                                    text = "↓ ${formatSpeed(telemetry.downSpeedBps)} • ↑ ${formatSpeed(telemetry.upSpeedBps)}",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = EmeraldDeep,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !shouldHideLogo,
+                            enter = fadeIn(tween(240)) + scaleIn(initialScale = 0.88f, animationSpec = tween(240)),
+                            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.86f, animationSpec = tween(180)),
+                        ) {
+                            Box(modifier = Modifier.testTag("atnet_logo_emblem")) {
+                                AtNetEmblem(
+                                    size = 114.dp,
+                                    isConnected = telemetry.status == ConnectionStatus.CONNECTED,
+                                )
+                            }
+                        }
                     }
 
                     // Upload Counter | Protocol Pill | Download Counter
@@ -777,9 +861,13 @@ fun AtNetVpnDashboard(
                                     uiState.isV2rayMode && uiState.selectedTweak == null -> {
                                         showCustomTweakEditor = true
                                     }
-                                    else -> onRequestConnect()
+                                    else -> {
+                                        hideLogoOnConnect = true
+                                        onRequestConnect()
+                                    }
                                 }
                             } else {
+                                hideLogoOnConnect = false
                                 onRequestDisconnect()
                             }
                         },
@@ -1358,6 +1446,14 @@ private fun formatBytes(bytes: Long): String {
         bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
         bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
         else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+private fun formatSpeed(bps: Long): String {
+    return when {
+        bps < 1024L -> "${bps.coerceAtLeast(0L)} B/s"
+        bps < 1024L * 1024L -> String.format(Locale.US, "%.1f KB/s", bps / 1024.0)
+        else -> String.format(Locale.US, "%.2f MB/s", bps / (1024.0 * 1024.0))
     }
 }
 

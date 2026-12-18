@@ -32,8 +32,6 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
@@ -601,7 +599,8 @@ fun LogsAndDiagnosticsDialog(
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
 ) {
     BackHandler(onBack = onDismiss)
-    var showEngineDetails by remember { mutableStateOf(false) }
+    @Suppress("UNUSED_VARIABLE")
+    val unusedCaps = nativeCaps
     val listState = rememberLazyListState()
 
     LaunchedEffect(logs.size) {
@@ -681,68 +680,6 @@ fun LogsAndDiagnosticsDialog(
                                     }
                                     IconButton(onClick = onRefreshIp) {
                                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Public IP")
-                                    }
-                                }
-                            }
-
-                            Card(
-                                shape = RoundedCornerShape(14.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable { showEngineDetails = !showEngineDetails },
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    val readyCount = nativeCaps.validations.count { it.isValid }
-                                    val totalCount = nativeCaps.validations.size
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "Built-in Protocol Libraries (jniLibs)",
-                                                style = MaterialTheme.typography.titleSmall,
-                                            )
-                                            Text(
-                                                text = if (totalCount > 0) {
-                                                    "SSH2 + $readyCount/$totalCount built-in .so engines ready"
-                                                } else {
-                                                    "Verifying jniLibs/*.so engines..."
-                                                },
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = Color(0xFF8AA895),
-                                            )
-                                        }
-                                        Icon(
-                                            imageVector = if (showEngineDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                            contentDescription = "Toggle Engine Details",
-                                        )
-                                    }
-                                    if (showEngineDetails) {
-                                        HorizontalDivider(color = Color(0xFF233228))
-                                        EngineBadgeRow("SSH2 (mwiede/JSch)", true, "Built-in • Active")
-                                        if (nativeCaps.validations.isNotEmpty()) {
-                                            nativeCaps.validations.forEach { info ->
-                                                EngineBadgeRow(
-                                                    label = info.name,
-                                                    ready = info.isValid,
-                                                    fallbackNote = info.detail,
-                                                )
-                                            }
-                                        } else {
-                                            EngineBadgeRow("libhev-socks5-tunnel.so", nativeCaps.hasHevSocks5Tunnel, "Checking...")
-                                            EngineBadgeRow("libgojni.so (V2Ray / Xray)", nativeCaps.hasXrayAar, "Checking...")
-                                            EngineBadgeRow("libhysteria.so (Hysteria 2)", nativeCaps.hasHysteria2, "Checking...")
-                                            EngineBadgeRow("libdnstt.so (DNSTT)", nativeCaps.hasDnstt, "Checking...")
-                                            EngineBadgeRow("libovpnexec.so (OpenVPN)", nativeCaps.hasOpenVpn, "Checking...")
-                                        }
                                     }
                                 }
                             }
@@ -861,22 +798,6 @@ internal fun buildFormattedLogText(timestamp: String, message: String): Annotate
     }
 }
 
-@Composable
-private fun EngineBadgeRow(label: String, ready: Boolean, fallbackNote: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(label, fontFamily = JetBrainsMono, fontSize = 11.sp)
-        Text(
-            text = if (ready) "READY" else fallbackNote,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = if (ready) Color(0xFF009E1B) else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
 
 @Composable
 fun SettingsAndSplitTunnelDialog(

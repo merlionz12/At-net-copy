@@ -18,7 +18,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.KeyStore
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -29,6 +31,7 @@ import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -125,6 +128,7 @@ class OpenVpnTransportRelay(
                 onLog(LogLevel.PROTOCOL, "Payload: ${"*".repeat(payloadLen.coerceIn(32, 160))}", LogStyle.DEFAULT)
             }
 
+            var awaitingPostContinueHttp = false
             when (tweak.setupMode) {
                 SetupMode.HTTP_PAYLOAD -> {
                     val resolvedCustomProxy = resolveCustomProxyEndpoint(
@@ -149,30 +153,29 @@ class OpenVpnTransportRelay(
                         targetPort = ovpnTargetPort,
                     )
 
-                    val proxyResp = readHttpHeaderBlock(raw.getInputStream(), maxBytes = 32 * 1024)
-                    val statusLine = proxyResp.headerText.lineSequence().firstOrNull().orEmpty().trim()
-                    val statusCode = parseHttpStatusCode(statusLine)
-                    if (statusLine.isNotBlank()) {
-                        onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(statusLine)}</b>", LogStyle.BOLD)
+                    val handshake = readValidTunnelHandshakeResponse(raw.getInputStream())
+                    handshake.statusLines.forEach { line ->
+                        onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(line)}</b>", LogStyle.BOLD)
                     }
 
-                    if (statusCode in 100..299) {
+                    if (handshake.accepted) {
+                        awaitingPostContinueHttp = handshake.lastStatusCode == 100
                         send200Established(clientOut)
-                        if (proxyResp.trailingBytes.isNotEmpty()) {
-                            clientOut.write(proxyResp.trailingBytes)
+                        if (handshake.trailingBytes.isNotEmpty() && !looksLikeUnexpectedPlainTextStream(handshake.trailingBytes)) {
+                            clientOut.write(handshake.trailingBytes)
                             clientOut.flush()
+                        } else if (handshake.trailingBytes.isNotEmpty()) {
+                            onLog(LogLevel.WARN, "OpenVPN proxy returned unexpected text stream after handshake", LogStyle.WARNING)
+                            clientOut.close()
+                            return
                         }
                         if (connectRequest.trailingBytes.isNotEmpty()) {
                             raw.getOutputStream().write(connectRequest.trailingBytes)
                             raw.getOutputStream().flush()
                         }
                     } else {
-                        val errReply = if (proxyResp.headerText.isNotBlank()) {
-                            proxyResp.headerText
-                        } else {
-                            "HTTP/1.1 502 Bad Gateway\r\n\r\n"
-                        }
-                        onLog(LogLevel.ERROR, "OpenVPN proxy handshake rejected ($statusLine)", LogStyle.ERROR)
+                        val errReply = "HTTP/1.1 502 Bad Gateway\r\n\r\n"
+                        onLog(LogLevel.ERROR, "OpenVPN proxy handshake rejected (${handshake.statusLines.lastOrNull().orEmpty()})", LogStyle.ERROR)
                         clientOut.write(errReply.toByteArray(Charsets.ISO_8859_1))
                         clientOut.flush()
                         return
@@ -181,7 +184,7 @@ class OpenVpnTransportRelay(
 
                 SetupMode.SSL_SNI -> {
                     val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
-                    onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> $resolvedSni", LogStyle.DEFAULT)
+                    onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> ${maskHost(resolvedSni)}", LogStyle.DEFAULT)
 
                     val raw = openProtectedTcp(effectiveServer.host, ovpnTargetPort)
                     val ssl = wrapWithSniTls(
@@ -202,7 +205,7 @@ class OpenVpnTransportRelay(
 
                 SetupMode.SSL_PAYLOAD -> {
                     val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
-                    onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> $resolvedSni", LogStyle.DEFAULT)
+                    onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> ${maskHost(resolvedSni)}", LogStyle.DEFAULT)
 
                     val resolvedCustomProxy = resolveCustomProxyEndpoint(
                         rawProxy = tweak.remoteProxyHost,
@@ -235,15 +238,25 @@ class OpenVpnTransportRelay(
                             targetPort = upstreamPort,
                         )
 
-                        val upgradeResp = readHttpHeaderBlock(ssl.inputStream, maxBytes = 32 * 1024)
-                        val statusLine = upgradeResp.headerText.lineSequence().firstOrNull().orEmpty().trim()
-                        if (statusLine.isNotBlank()) {
-                            onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(statusLine)}</b>", LogStyle.BOLD)
+                        val handshake = readValidTunnelHandshakeResponse(ssl.inputStream)
+                        handshake.statusLines.forEach { line ->
+                            onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(line)}</b>", LogStyle.BOLD)
                         }
-                        send200Established(clientOut)
-                        if (upgradeResp.trailingBytes.isNotEmpty()) {
-                            clientOut.write(upgradeResp.trailingBytes)
+                        if (!handshake.accepted) {
+                            onLog(LogLevel.ERROR, "OpenVPN SSL payload handshake rejected (${handshake.statusLines.lastOrNull().orEmpty()})", LogStyle.ERROR)
+                            clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                             clientOut.flush()
+                            return
+                        }
+                        awaitingPostContinueHttp = handshake.lastStatusCode == 100
+                        send200Established(clientOut)
+                        if (handshake.trailingBytes.isNotEmpty() && !looksLikeUnexpectedPlainTextStream(handshake.trailingBytes)) {
+                            clientOut.write(handshake.trailingBytes)
+                            clientOut.flush()
+                        } else if (handshake.trailingBytes.isNotEmpty()) {
+                            onLog(LogLevel.WARN, "OpenVPN SSL relay returned unexpected text stream after handshake", LogStyle.WARNING)
+                            clientOut.close()
+                            return
                         }
                     } else {
                         send200Established(clientOut)
@@ -261,10 +274,10 @@ class OpenVpnTransportRelay(
                 }
             }
 
-            val remote = upstream ?: return
+            val remote = upstream
             remote.soTimeout = 0
             runCatching { remote.keepAlive = true }
-            relayBidirectional(client, remote)
+            relayBidirectional(client, remote, awaitingPostContinueHttp)
         } catch (t: Throwable) {
             if (!stopped.get()) {
                 onLog(LogLevel.WARN, "OpenVPN relay notice: ${t.message ?: t.javaClass.simpleName}", LogStyle.WARNING)
@@ -349,20 +362,41 @@ class OpenVpnTransportRelay(
     }
 
     private fun createSslSocketFactory(allowInsecure: Boolean): SSLSocketFactory {
-        // TRP Tunnel SSLUtil accepts self-signed / CDN front certificates on SNI tunnels,
-        // while still respecting explicit certificate verification inside OpenVPN itself.
-        if (!allowInsecure) {
-            // Allow CDN SNI fronts whose certificate matches SNI rather than backend IP
+        val defaultFactory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+            init(null as KeyStore?)
         }
-        val trustAll = arrayOf<TrustManager>(
+        if (!allowInsecure) {
+            return SSLContext.getInstance("TLS").apply {
+                init(null, defaultFactory.trustManagers, SecureRandom())
+            }.socketFactory
+        }
+        val platformTrustManager = defaultFactory.trustManagers
+            .filterIsInstance<X509TrustManager>()
+            .firstOrNull()
+        val sniFrontTrustManager = arrayOf<TrustManager>(
             object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    if (chain.isNullOrEmpty()) throw CertificateException("Empty client certificate chain")
+                    platformTrustManager?.checkClientTrusted(chain, authType)
+                }
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    if (chain.isNullOrEmpty()) throw CertificateException("Empty server certificate chain")
+                    val verifiedBySystem = runCatching {
+                        platformTrustManager?.checkServerTrusted(chain, authType)
+                    }.isSuccess
+                    if (!verifiedBySystem) {
+                        // Allow CDN SNI front / self-signed tunnel endpoints only when user enabled allowInsecure
+                        chain[0].checkValidity()
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> =
+                    platformTrustManager?.acceptedIssuers ?: emptyArray()
             },
         )
         return SSLContext.getInstance("TLS").apply {
-            init(null, trustAll, SecureRandom())
+            init(null, sniFrontTrustManager, SecureRandom())
         }.socketFactory
     }
 
@@ -415,7 +449,11 @@ class OpenVpnTransportRelay(
         }
     }
 
-    private fun relayBidirectional(local: Socket, remote: Socket) {
+    private fun relayBidirectional(
+        local: Socket,
+        remote: Socket,
+        expectPossiblePostContinueHttp: Boolean = false,
+    ) {
         val localIn = local.getInputStream()
         val localOut = local.getOutputStream()
         val remoteIn = remote.getInputStream()
@@ -429,7 +467,11 @@ class OpenVpnTransportRelay(
             start()
         }
 
-        copyStream(remoteIn, localOut, bufferSize = 32_768)
+        copyUpstreamToOpenVpnClient(
+            remoteIn = remoteIn,
+            localOut = localOut,
+            expectPossiblePostContinueHttp = expectPossiblePostContinueHttp,
+        )
         runCatching { local.shutdownOutput() }
         upstreamWriter.join(500L)
     }
@@ -446,6 +488,58 @@ class OpenVpnTransportRelay(
         }
     }
 
+    private fun copyUpstreamToOpenVpnClient(
+        remoteIn: InputStream,
+        localOut: OutputStream,
+        expectPossiblePostContinueHttp: Boolean,
+    ) {
+        runCatching {
+            val buf = ByteArray(32_768)
+            val firstRead = remoteIn.read(buf)
+            if (firstRead <= 0) return@runCatching
+
+            var initialBytes = buf.copyOf(firstRead)
+            if (expectPossiblePostContinueHttp && startsWithHttpResponse(initialBytes)) {
+                val chained = consumeHttpHeaderFromBufferAndStream(initialBytes, remoteIn)
+                val statusLine = chained.headerText.lineSequence().firstOrNull().orEmpty().trim()
+                if (statusLine.isNotBlank()) {
+                    onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(statusLine)}</b>", LogStyle.BOLD)
+                }
+                val statusCode = parseHttpStatusCode(statusLine)
+                if (statusCode !in 100..299) {
+                    onLog(LogLevel.ERROR, "OpenVPN proxy rejected upgrade (${formatStatusLogLine(statusLine)})", LogStyle.ERROR)
+                    return@runCatching
+                }
+                initialBytes = chained.trailingBytes
+            }
+
+            if (initialBytes.isNotEmpty()) {
+                if (looksLikeUnexpectedPlainTextStream(initialBytes)) {
+                    val preview = String(initialBytes, 0, minOf(initialBytes.size, 64), Charsets.ISO_8859_1)
+                        .lineSequence()
+                        .firstOrNull()
+                        .orEmpty()
+                        .trim()
+                    onLog(
+                        LogLevel.WARN,
+                        "Proxy/server sent non-OpenVPN response ($preview) — check payload/port pairing",
+                        LogStyle.WARNING,
+                    )
+                    return@runCatching
+                }
+                localOut.write(initialBytes)
+                localOut.flush()
+            }
+
+            while (!stopped.get()) {
+                val read = remoteIn.read(buf)
+                if (read <= 0) break
+                localOut.write(buf, 0, read)
+                localOut.flush()
+            }
+        }
+    }
+
     fun stop() {
         stopped.set(true)
         acceptJob?.cancel()
@@ -458,6 +552,81 @@ class OpenVpnTransportRelay(
         val headerText: String,
         val trailingBytes: ByteArray,
     )
+
+    private data class TunnelHandshakeResult(
+        val accepted: Boolean,
+        val lastStatusCode: Int,
+        val statusLines: List<String>,
+        val trailingBytes: ByteArray,
+    )
+
+    private fun readValidTunnelHandshakeResponse(input: InputStream): TunnelHandshakeResult {
+        val statusLines = mutableListOf<String>()
+        var current = readHttpHeaderBlock(input, maxBytes = 32 * 1024)
+        var statusLine = current.headerText.lineSequence().firstOrNull().orEmpty().trim()
+        var statusCode = parseHttpStatusCode(statusLine)
+        if (statusLine.isNotBlank()) statusLines += statusLine
+
+        var hops = 0
+        while (statusCode == 100 && startsWithHttpResponse(current.trailingBytes) && hops < 4) {
+            hops++
+            current = consumeHttpHeaderFromBufferAndStream(current.trailingBytes, input)
+            statusLine = current.headerText.lineSequence().firstOrNull().orEmpty().trim()
+            statusCode = parseHttpStatusCode(statusLine)
+            if (statusLine.isNotBlank()) statusLines += statusLine
+        }
+
+        return TunnelHandshakeResult(
+            accepted = statusCode in 100..299,
+            lastStatusCode = statusCode,
+            statusLines = statusLines,
+            trailingBytes = current.trailingBytes,
+        )
+    }
+
+    private fun consumeHttpHeaderFromBufferAndStream(initialBuf: ByteArray, input: InputStream): HttpHeaderRead {
+        val collected = ByteArrayOutputStream()
+        collected.write(initialBuf)
+        val existing = collected.toByteArray()
+        val existingEnd = findHeaderEnd(existing)
+        if (existingEnd > 0) {
+            return HttpHeaderRead(
+                headerText = String(existing, 0, existingEnd, Charsets.ISO_8859_1),
+                trailingBytes = existing.copyOfRange(existingEnd, existing.size),
+            )
+        }
+        while (collected.size() < 32 * 1024) {
+            val b = input.read()
+            if (b < 0) break
+            collected.write(b)
+            val arr = collected.toByteArray()
+            val end = findHeaderEnd(arr)
+            if (end > 0) {
+                return HttpHeaderRead(
+                    headerText = String(arr, 0, end, Charsets.ISO_8859_1),
+                    trailingBytes = arr.copyOfRange(end, arr.size),
+                )
+            }
+        }
+        val all = collected.toByteArray()
+        return HttpHeaderRead(
+            headerText = String(all, Charsets.ISO_8859_1),
+            trailingBytes = ByteArray(0),
+        )
+    }
+
+    private fun findHeaderEnd(arr: ByteArray): Int {
+        for (i in 3 until arr.size) {
+            if (arr[i - 3] == '\r'.code.toByte() &&
+                arr[i - 2] == '\n'.code.toByte() &&
+                arr[i - 1] == '\r'.code.toByte() &&
+                arr[i] == '\n'.code.toByte()
+            ) {
+                return i + 1
+            }
+        }
+        return -1
+    }
 
     private fun readHttpHeaderBlock(input: InputStream, maxBytes: Int): HttpHeaderRead {
         val collected = ByteArrayOutputStream()
@@ -553,6 +722,29 @@ class OpenVpnTransportRelay(
         internal fun parseHttpStatusCode(statusLine: String): Int {
             val parts = statusLine.trim().split(Regex("\\s+"))
             return parts.getOrNull(1)?.toIntOrNull() ?: 0
+        }
+
+        internal fun maskHost(host: String): String {
+            val len = host.trim().length.coerceIn(8, 18)
+            return "*".repeat(len)
+        }
+
+        internal fun startsWithHttpResponse(bytes: ByteArray): Boolean {
+            if (bytes.size < 5) return false
+            val prefix = String(bytes, 0, minOf(bytes.size, 8), Charsets.ISO_8859_1)
+            return prefix.startsWith("HTTP/")
+        }
+
+        internal fun looksLikeUnexpectedPlainTextStream(bytes: ByteArray): Boolean {
+            if (bytes.size < 2) return false
+            val sampleLen = minOf(bytes.size, 32)
+            val text = String(bytes, 0, sampleLen, Charsets.ISO_8859_1)
+            return text.startsWith("HTTP/") ||
+                text.startsWith("Invalid", ignoreCase = true) ||
+                text.startsWith("Internal", ignoreCase = true) ||
+                text.startsWith("<!DOCTYPE", ignoreCase = true) ||
+                text.startsWith("<html", ignoreCase = true) ||
+                text.startsWith("SSH-")
         }
 
         private fun isNumericIp(host: String): Boolean {

@@ -586,6 +586,12 @@ object OpenVpnConfigNormalizer {
                     }
                 }
 
+                if (usesRelay || effectiveProto.startsWith("tcp", ignoreCase = true)) {
+                    if (firstWord == "fragment" || firstWord == "mtu-disc") {
+                        continue
+                    }
+                }
+
                 if (usesRelay) {
                     if (firstWord == "explicit-exit-notify" ||
                         firstWord == "http-proxy" ||

@@ -26,8 +26,10 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Properties
 import java.util.concurrent.CountDownLatch
@@ -39,6 +41,7 @@ import javax.net.ssl.SSLParameters
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -311,7 +314,7 @@ class SshTunnelEngine(
                 val activeUpstream: Socket = when (tweak.setupMode) {
                     SetupMode.SSL_SNI,
                     SetupMode.SSL_PAYLOAD,
-                    -> wrapWithSniTls(fallbackSocket, connectHost, connectPort, resolvedSni, tweak.tlsVersion)
+                    -> wrapWithSniTls(fallbackSocket, connectHost, connectPort, resolvedSni, tweak.tlsVersion, server.allowInsecure)
                     else -> fallbackSocket
                 }
                 upstream = activeUpstream
@@ -321,18 +324,21 @@ class SshTunnelEngine(
                 val activeUpstream: Socket = when (tweak.setupMode) {
                     SetupMode.SSL_SNI,
                     SetupMode.SSL_PAYLOAD,
-                    -> wrapWithSniTls(rawSocket, connectHost, connectPort, resolvedSni, tweak.tlsVersion)
+                    -> wrapWithSniTls(rawSocket, connectHost, connectPort, resolvedSni, tweak.tlsVersion, server.allowInsecure)
                     else -> rawSocket
                 }
                 upstream = activeUpstream
             }
-            val activeUpstream = upstream!!
+            val activeUpstream = upstream
 
             val hasPayloadToInject = tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
                 tweak.setupMode == SetupMode.SSL_PAYLOAD ||
                 (tweak.setupMode != SetupMode.DIRECT && tweak.setupMode != SetupMode.SSL_SNI && tweak.customPayload.isNotBlank())
 
             if (hasPayloadToInject) {
+                if (tweak.customPayload.isNotBlank()) {
+                    onLog(LogLevel.PROTOCOL, "Payload: ${maskPayload(tweak.customPayload)}", LogStyle.DEFAULT)
+                }
                 onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
                 onLog(LogLevel.PROTOCOL, "Auto Replace Enabled", LogStyle.DEFAULT)
 
@@ -410,21 +416,48 @@ class SshTunnelEngine(
         port: Int,
         sni: String,
         tlsVersion: String,
+        allowInsecure: Boolean,
     ): SSLSocket {
-        val trustAll = arrayOf<TrustManager>(
-            object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            },
-        )
-        val factory: SSLSocketFactory = SSLContext.getInstance("TLS").apply {
-            init(null, trustAll, SecureRandom())
-        }.socketFactory
+        val defaultFactory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+            init(null as KeyStore?)
+        }
+        val factory: SSLSocketFactory = if (!allowInsecure) {
+            SSLContext.getInstance("TLS").apply {
+                init(null, defaultFactory.trustManagers, SecureRandom())
+            }.socketFactory
+        } else {
+            val platformTrustManager = defaultFactory.trustManagers
+                .filterIsInstance<X509TrustManager>()
+                .firstOrNull()
+            val sniFrontTrustManager = arrayOf<TrustManager>(
+                object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                        if (chain.isNullOrEmpty()) throw CertificateException("Empty client certificate chain")
+                        platformTrustManager?.checkClientTrusted(chain, authType)
+                    }
+
+                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                        if (chain.isNullOrEmpty()) throw CertificateException("Empty server certificate chain")
+                        val verifiedBySystem = runCatching {
+                            platformTrustManager?.checkServerTrusted(chain, authType)
+                        }.isSuccess
+                        if (!verifiedBySystem) {
+                            chain[0].checkValidity()
+                        }
+                    }
+
+                    override fun getAcceptedIssuers(): Array<X509Certificate> =
+                        platformTrustManager?.acceptedIssuers ?: emptyArray()
+                },
+            )
+            SSLContext.getInstance("TLS").apply {
+                init(null, sniFrontTrustManager, SecureRandom())
+            }.socketFactory
+        }
 
         val sslSocket = factory.createSocket(rawSocket, host, port, true) as SSLSocket
         if (sni.isNotBlank() && !isNumericIp(sni)) {
-            onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> $sni", LogStyle.DEFAULT)
+            onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> ${maskHost(sni)}", LogStyle.DEFAULT)
             val params: SSLParameters = sslSocket.sslParameters
             params.serverNames = listOf(SNIHostName(sni))
             sslSocket.sslParameters = params
@@ -700,7 +733,12 @@ class SshTunnelEngine(
         const val PREFERRED_INJECTOR_PORT = 8989
 
         internal fun maskHost(host: String): String {
-            val len = host.trim().length.coerceIn(8, 14)
+            val len = host.trim().length.coerceIn(8, 18)
+            return "*".repeat(len)
+        }
+
+        internal fun maskPayload(payload: String): String {
+            val len = payload.trim().length.coerceIn(24, 96)
             return "*".repeat(len)
         }
 

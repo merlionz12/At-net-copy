@@ -114,10 +114,9 @@ fun UpdateNotesDialog(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    Text("• Built-in libhev-socks5-tunnel.so (TUN2SOCKS + MapDNS) for websites & Telegram.")
-                    Text("• Built-in libgojni.so (${nativeCaps.xrayCoreVersion.ifBlank { "Xray-core" }}) for V2Ray / Xray.")
-                    Text("• Built-in libhysteria.so, libdnstt.so, libopenvpn.so & libovpnexec.so from jniLibs.")
-                    Text("• Added IP Hunter, VPN Tethering proxy, V2Ray Settings, and HWID tools.")
+                    Text("• Multi-protocol support: OpenVPN, SSH, DNSTT SlowDNS, UDP Hysteria, and V2Ray.")
+                    Text("• Custom HTTP/WS Payload, SSL/TLS SNI (TLSv1–TLSv1.3), and V2Ray JSON/URI setups.")
+                    Text("• Masked SNI host & payload logging, IP Hunter, VPN Tethering, and Split Tunneling.")
                 }
             },
             confirmButton = {

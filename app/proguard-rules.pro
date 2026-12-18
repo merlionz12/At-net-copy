@@ -12,10 +12,11 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep V2Ray / Xray Go-mobile JNI bindings and JSch SSH2 engine classes for release AAB builds
+-keep class libv2ray.** { *; }
+-keep class go.** { *; }
+-keep class com.jcraft.jsch.** { *; }
+-keep class com.v2ray.ang.service.TProxyService { *; }
+-dontwarn org.bouncycastle.**
+-dontwarn org.ietf.jgss.**
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile

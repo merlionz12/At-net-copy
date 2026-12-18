@@ -88,6 +88,9 @@ object VpnRuntimeState {
     private var logCounter = 0L
     private var noticeCounter = 0L
 
+    @Volatile
+    private var sensitiveTerms: List<String> = emptyList()
+
     private val _telemetry = MutableStateFlow(VpnTelemetryState())
     val telemetry: StateFlow<VpnTelemetryState> = _telemetry.asStateFlow()
 
@@ -96,6 +99,50 @@ object VpnRuntimeState {
 
     private val _connectionNotice = MutableStateFlow<ConnectionNotice?>(null)
     val connectionNotice: StateFlow<ConnectionNotice?> = _connectionNotice.asStateFlow()
+
+    fun setSensitiveTerms(terms: List<String>) {
+        val cleaned = terms
+            .flatMap { raw ->
+                val trimmed = raw.trim()
+                if (trimmed.isBlank()) {
+                    emptyList()
+                } else {
+                    val singleLine = trimmed
+                        .replace("\r\n", " ")
+                        .replace("\n", " ")
+                        .replace("\r", " ")
+                        .trim()
+                    val splitParts = trimmed
+                        .replace("[rotate=", "")
+                        .replace("]", "")
+                        .split(';')
+                        .map { it.trim() }
+                    listOf(trimmed, singleLine) + splitParts
+                }
+            }
+            .map { it.trim() }
+            .filter { it.length >= 3 && !it.startsWith("[") && it != "127.0.0.1" }
+            .distinct()
+            .sortedByDescending { it.length }
+        sensitiveTerms = cleaned
+    }
+
+    fun clearSensitiveTerms() {
+        sensitiveTerms = emptyList()
+    }
+
+    internal fun redactSensitiveMessage(message: String): String {
+        val terms = sensitiveTerms
+        if (terms.isEmpty() || message.isBlank()) return message
+        var out = message
+        for (term in terms) {
+            if (out.contains(term, ignoreCase = true)) {
+                val mask = "*".repeat(term.length.coerceIn(6, 24))
+                out = out.replace(term, mask, ignoreCase = true)
+            }
+        }
+        return out
+    }
 
     fun updateTelemetry(transform: (VpnTelemetryState) -> VpnTelemetryState) {
         _telemetry.update(transform)
@@ -124,11 +171,12 @@ object VpnRuntimeState {
             else -> LogStyle.DEFAULT
         },
     ) {
+        val maskedMessage = redactSensitiveMessage(message)
         val entry = VpnLogEntry(
             id = ++logCounter,
             timestamp = timeFormat.format(Date()),
             level = level,
-            message = message,
+            message = maskedMessage,
             style = style,
         )
         _logs.update { current ->

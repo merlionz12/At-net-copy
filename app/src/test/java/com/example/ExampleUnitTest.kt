@@ -648,4 +648,91 @@ class ExampleUnitTest {
         assertTrue(rendered.contains("GET wss://edge.example.com/ HTTP/1.1"))
         assertFalse(rendered.contains("[sni]"))
     }
+
+    @Test
+    fun openVpnTransportRelay_detectsPlainTextErrorStreamsThatCauseBadEncapsulatedLength() {
+        assertTrue(
+            com.example.vpn.OpenVpnTransportRelay.looksLikeUnexpectedPlainTextStream(
+                "Invalid HTTP request".toByteArray(Charsets.ISO_8859_1),
+            ),
+        )
+        assertTrue(
+            com.example.vpn.OpenVpnTransportRelay.looksLikeUnexpectedPlainTextStream(
+                "HTTP/1.1 400 Bad Request\r\n\r\n".toByteArray(Charsets.ISO_8859_1),
+            ),
+        )
+        assertTrue(
+            com.example.vpn.OpenVpnTransportRelay.startsWithHttpResponse(
+                "HTTP/1.1 101 Switching Protocols\r\n\r\n".toByteArray(Charsets.ISO_8859_1),
+            ),
+        )
+        assertFalse(
+            com.example.vpn.OpenVpnTransportRelay.looksLikeUnexpectedPlainTextStream(
+                byteArrayOf(0x00, 0x2A, 0x38, 0x01, 0x10, 0x20),
+            ),
+        )
+        assertFalse(
+            com.example.vpn.OpenVpnTransportRelay.startsWithHttpResponse(
+                byteArrayOf(0x00, 0x2A, 0x38, 0x01, 0x10, 0x20),
+            ),
+        )
+    }
+
+    @Test
+    fun vpnRuntimeState_masksSniHostAndPayloadInLogs() {
+        com.example.vpn.VpnRuntimeState.clearLogs()
+        com.example.vpn.VpnRuntimeState.setSensitiveTerms(
+            listOf(
+                "secret-sni.example.net",
+                "GET /ws-secret HTTP/1.1[crlf]Host: [host][crlf][crlf]",
+            ),
+        )
+        try {
+            com.example.vpn.VpnRuntimeState.log(
+                com.example.vpn.LogLevel.PROTOCOL,
+                "SNI: secret-sni.example.net | Payload: GET /ws-secret HTTP/1.1[crlf]Host: [host][crlf][crlf]",
+            )
+            val entry = com.example.vpn.VpnRuntimeState.logs.value.single()
+            assertFalse(entry.message.contains("secret-sni.example.net"))
+            assertFalse(entry.message.contains("ws-secret"))
+            assertTrue(entry.message.contains("******"))
+        } finally {
+            com.example.vpn.VpnRuntimeState.clearSensitiveTerms()
+        }
+    }
+
+    @Test
+    fun openVpnConfigNormalizer_stripsFragmentAndMtuDiscOverTcpRelay() {
+        val raw = """
+            client
+            dev tun
+            proto udp
+            remote 45.77.10.20 1194
+            fragment 1300
+            mtu-disc yes
+            auth-user-pass
+        """.trimIndent()
+        val server = ServerProfile(
+            id = "ovpn_frag",
+            name = "Frag Node",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            host = "45.77.10.20",
+            port = 1194,
+            tcpPort = 443,
+            ovpnRawContent = raw,
+        )
+        val tweak = TweakProfile(
+            id = "twk_http_frag",
+            name = "HTTP Payload",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.HTTP_PAYLOAD,
+            customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf][crlf]",
+        )
+        val effective = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak, localRelayPort = 41234)
+        assertFalse(effective.contains("fragment"))
+        assertFalse(effective.contains("mtu-disc"))
+        assertTrue(effective.contains("proto tcp-client"))
+    }
 }

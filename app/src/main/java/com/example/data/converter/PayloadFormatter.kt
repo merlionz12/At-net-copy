@@ -229,7 +229,7 @@ object PayloadFormatter {
             return rawInput
         }
         return runCatching {
-            val decoded = java.util.Base64.getDecoder().decode(compact)
+            val decoded = decodeBase64Compat(compact) ?: return@runCatching rawInput
             val keyBytes = MessageDigest.getInstance("SHA-256").digest(password.toByteArray(Charsets.UTF_8))
             val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
             cipher.init(
@@ -244,5 +244,30 @@ object PayloadFormatter {
                 plain.contains("-----BEGIN CERTIFICATE-----")
             if (looksLikeOvpn) plain else rawInput
         }.getOrDefault(rawInput)
+    }
+
+    private fun decodeBase64Compat(input: String): ByteArray? {
+        val out = java.io.ByteArrayOutputStream((input.length * 3) / 4 + 4)
+        var buffer = 0
+        var bits = 0
+        for (ch in input) {
+            val value = when (ch) {
+                in 'A'..'Z' -> ch.code - 'A'.code
+                in 'a'..'z' -> ch.code - 'a'.code + 26
+                in '0'..'9' -> ch.code - '0'.code + 52
+                '+', '-' -> 62
+                '/', '_' -> 63
+                '=' -> break
+                '\r', '\n', ' ', '\t' -> continue
+                else -> return null
+            }
+            buffer = (buffer shl 6) or value
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                out.write((buffer shr bits) and 0xFF)
+            }
+        }
+        return out.toByteArray()
     }
 }
