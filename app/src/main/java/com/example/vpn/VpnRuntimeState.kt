@@ -91,6 +91,12 @@ object VpnRuntimeState {
     @Volatile
     private var sensitiveTerms: List<String> = emptyList()
 
+    @Volatile
+    private var sensitiveSecrets: List<String> = emptyList()
+
+    @Volatile
+    private var sensitivePorts: Set<Int> = emptySet()
+
     private val _telemetry = MutableStateFlow(VpnTelemetryState())
     val telemetry: StateFlow<VpnTelemetryState> = _telemetry.asStateFlow()
 
@@ -100,8 +106,14 @@ object VpnRuntimeState {
     private val _connectionNotice = MutableStateFlow<ConnectionNotice?>(null)
     val connectionNotice: StateFlow<ConnectionNotice?> = _connectionNotice.asStateFlow()
 
-    fun setSensitiveTerms(terms: List<String>) {
-        val cleaned = terms
+    private val NON_SECRET_COMMON_WORDS = setOf(
+        "vpn", "ssh", "ssl", "tls", "tcp", "udp", "dns", "http", "https",
+        "proxy", "server", "host", "port", "user", "pass", "none", "test",
+        "true", "false", "auto", "open", "connect", "connected", "root",
+    )
+
+    private fun extractExpandedTerms(terms: List<String>): List<String> {
+        return terms
             .flatMap { raw ->
                 val trimmed = raw.trim()
                 if (trimmed.isBlank()) {
@@ -112,34 +124,96 @@ object VpnRuntimeState {
                         .replace("\n", " ")
                         .replace("\r", " ")
                         .trim()
-                    val splitParts = trimmed
+                    val tildeSplit = trimmed.split('~').map { it.trim() }
+                    val semicolonSplit = trimmed
                         .replace("[rotate=", "")
                         .replace("]", "")
-                        .split(';')
+                        .split(';', ',')
                         .map { it.trim() }
-                    listOf(trimmed, singleLine) + splitParts
+                    val lineParts = trimmed
+                        .replace("[crlf]", "\n")
+                        .replace("[lf]", "\n")
+                        .replace("[split]", "\n")
+                        .replace("[split_delay]", "\n")
+                        .lines()
+                        .map { it.trim() }
+                    val hostOnlyParts = (tildeSplit + semicolonSplit).mapNotNull { candidate ->
+                        if (candidate.count { it == ':' } == 1) {
+                            candidate.substringBefore(':').trim().takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                    }
+                    listOf(trimmed, singleLine) + tildeSplit + semicolonSplit + lineParts + hostOnlyParts
                 }
             }
             .map { it.trim() }
-            .filter { it.length >= 3 && !it.startsWith("[") && it != "127.0.0.1" }
+            .filter { token ->
+                token.length >= 3 &&
+                    !token.startsWith("[") &&
+                    token != "127.0.0.1" &&
+                    token.lowercase() !in setOf("http/1.0", "http/1.1", "http/2", "get /", "post /")
+            }
             .distinct()
             .sortedByDescending { it.length }
-        sensitiveTerms = cleaned
+    }
+
+    fun setSensitiveTerms(
+        terms: List<String>,
+        ports: Collection<Int> = emptyList(),
+        credentials: Collection<String> = emptyList(),
+    ) {
+        sensitiveTerms = extractExpandedTerms(terms)
+        sensitivePorts = ports.filter { it in 1..65535 }.toSet()
+        sensitiveSecrets = credentials
+            .map { it.trim() }
+            .filter { cred ->
+                cred.length >= 2 && cred.lowercase() !in NON_SECRET_COMMON_WORDS
+            }
+            .distinct()
+            .sortedByDescending { it.length }
+    }
+
+    fun addSensitiveTerms(terms: Collection<String>) {
+        if (terms.isEmpty()) return
+        val merged = (sensitiveTerms + extractExpandedTerms(terms.toList()))
+            .distinct()
+            .sortedByDescending { it.length }
+        sensitiveTerms = merged
     }
 
     fun clearSensitiveTerms() {
         sensitiveTerms = emptyList()
+        sensitiveSecrets = emptyList()
+        sensitivePorts = emptySet()
     }
 
     internal fun redactSensitiveMessage(message: String): String {
-        val terms = sensitiveTerms
-        if (terms.isEmpty() || message.isBlank()) return message
+        if (message.isBlank()) return message
         var out = message
+        val terms = sensitiveTerms
         for (term in terms) {
             if (out.contains(term, ignoreCase = true)) {
                 val mask = "*".repeat(term.length.coerceIn(6, 24))
                 out = out.replace(term, mask, ignoreCase = true)
             }
+        }
+        val secrets = sensitiveSecrets
+        for (secret in secrets) {
+            val pattern = Regex("(?i)(?<![A-Za-z0-9])${Regex.escape(secret)}(?![A-Za-z0-9])")
+            if (pattern.containsMatchIn(out)) {
+                val mask = "*".repeat(secret.length.coerceIn(4, 14))
+                out = pattern.replace(out, mask)
+            }
+        }
+        val ports = sensitivePorts
+        for (port in ports) {
+            val portStr = port.toString()
+            // Mask host:port or ****:port (excluding 127.0.0.1 local loopback)
+            val colonPortRegex = Regex("(?<!127\\.0\\.0\\.1)(?<!\\d\\.\\d{1,3}\\.\\d{1,3}):$portStr\\b")
+            out = colonPortRegex.replace(out, ":****")
+            val labelPortRegex = Regex("(?i)\\b(proxy\\s*port|port)\\s*[:=]?\\s*$portStr\\b")
+            out = labelPortRegex.replace(out) { m -> "${m.groupValues[1]} ****" }
         }
         return out
     }

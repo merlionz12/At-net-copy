@@ -129,8 +129,9 @@ fun ServerSelectorSheet(
             val matchesProto = server.isAutoSelect || activeProto == null || server.protocol == activeProto
             val matchesQuery = searchQuery.isBlank() ||
                 server.name.contains(searchQuery, ignoreCase = true) ||
-                server.host.contains(searchQuery, ignoreCase = true) ||
-                server.countryCode.contains(searchQuery, ignoreCase = true)
+                server.countryCode.contains(searchQuery, ignoreCase = true) ||
+                server.serverType.contains(searchQuery, ignoreCase = true) ||
+                server.protocol.badgeLabel.contains(searchQuery, ignoreCase = true)
             matchesProto && matchesQuery
         }
     }
@@ -206,7 +207,7 @@ fun ServerSelectorSheet(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search server, country, or host...") },
+                placeholder = { Text("Search server name or country...") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -382,11 +383,15 @@ private fun ServerRowCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val hostCount = server.parseHostCandidates().size
                 Text(
                     text = if (server.isAutoSelect) {
                         "Auto probes fastest node for active tweak"
                     } else {
-                        "${server.protocol.badgeLabel} • ${server.serverType} • ${server.host}:${server.port}"
+                        buildString {
+                            append("${server.protocol.badgeLabel} • ${server.serverType}")
+                            if (hostCount > 1) append(" • $hostCount Hosts Failover")
+                        }
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -597,7 +602,6 @@ fun TweakSelectorSheet(
                                             append(" • ")
                                             append(tweak.tunnelType.ifBlank { tweak.setupMode.displayName })
                                             if (tweak.isSslMode()) append(" • ${tweak.tlsVersion}")
-                                            if (tweak.sniHost.isNotBlank()) append(" • SNI ${tweak.sniHost}")
                                             if (!compatible && !tweak.isV2rayTweak()) append(" (Switches best node)")
                                         },
                                         style = MaterialTheme.typography.bodyMedium,

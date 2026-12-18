@@ -252,8 +252,15 @@ fun ServerStatusDialog(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    val hostCount = srv.parseHostCandidates().size
                                     Text(
-                                        text = "${srv.protocol.badgeLabel} • ${srv.host}:${srv.port}",
+                                        text = buildString {
+                                            append("${srv.protocol.badgeLabel} • ${srv.serverType}")
+                                            if (srv.countryCode.isNotBlank() && srv.countryCode != "UN") {
+                                                append(" • ${srv.countryCode}")
+                                            }
+                                            if (hostCount > 1) append(" • $hostCount Hosts")
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )

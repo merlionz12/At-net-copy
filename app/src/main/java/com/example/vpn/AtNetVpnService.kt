@@ -14,6 +14,8 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.converter.OpenVpnConfigNormalizer
+import com.example.data.converter.PayloadFormatter
 import com.example.data.converter.V2RayJsonConverter
 import com.example.data.model.ProtocolType
 import com.example.data.model.ServerProfile
@@ -39,6 +41,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class AtNetVpnService : VpnService() {
@@ -57,11 +60,21 @@ class AtNetVpnService : VpnService() {
     private var telemetryJob: Job? = null
     private var connectJob: Job? = null
     private val connectAttemptCounter = AtomicLong(0L)
+    private val userRequestedStop = AtomicBoolean(false)
+    private val liveReconnectCount = AtomicLong(0L)
+    @Volatile
+    private var activeCandidateCursor = 0
 
     private val totalUp = AtomicLong(0L)
     private val totalDown = AtomicLong(0L)
     private var prevUp = 0L
     private var prevDown = 0L
+
+    private data class FailoverCandidate(
+        val server: ServerProfile,
+        val forceOvpnHost: Boolean,
+        val overrideV2rayTweak: TweakProfile? = null,
+    )
 
     override fun onCreate() {
         super.onCreate()
@@ -73,16 +86,19 @@ class AtNetVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
+                userRequestedStop.set(true)
                 disconnectVpn("Disconnected")
             }
             ACTION_CONNECT, null -> {
+                userRequestedStop.set(false)
+                liveReconnectCount.set(0L)
                 promoteToForeground("Connecting...")
                 val previousJob = connectJob
                 val attemptId = connectAttemptCounter.incrementAndGet()
                 connectJob = serviceScope.launch {
                     runCatching { previousJob?.cancelAndJoin() }
-                    if (attemptId == connectAttemptCounter.get()) {
-                        connectPipeline(attemptId)
+                    if (attemptId == connectAttemptCounter.get() && !userRequestedStop.get()) {
+                        connectPipeline(attemptId, startIndex = 0)
                     }
                 }
             }
@@ -91,11 +107,13 @@ class AtNetVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        userRequestedStop.set(true)
         disconnectVpn("VPN permission revoked")
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        userRequestedStop.set(true)
         val telemetry = VpnRuntimeState.telemetry.value
         val stillRunning = activeSessionProtocol != null ||
             connectJob?.isActive == true ||
@@ -120,8 +138,8 @@ class AtNetVpnService : VpnService() {
         return caps
     }
 
-    private suspend fun connectPipeline(attemptId: Long) {
-        cleanupActiveTunnel()
+    private suspend fun connectPipeline(attemptId: Long, startIndex: Int = 0) {
+        cleanupActiveTunnel(clearSensitive = false)
         totalUp.set(0L)
         totalDown.set(0L)
         prevUp = 0L
@@ -153,10 +171,11 @@ class AtNetVpnService : VpnService() {
             setupMode = SetupMode.DIRECT,
         )
 
-        val resolvedServer: ServerProfile
+        val candidates: List<FailoverCandidate>
         val displayServerName: String
+        var rawSelectedServer: ServerProfile? = null
+
         if (isV2rayTweak) {
-            // Never read Server Spinner when V2Ray is selected in Payload Spinner
             val uriHost = if (selectedTweak.v2rayUseUri && selectedTweak.v2rayUri.isNotBlank()) {
                 runCatching { android.net.Uri.parse(selectedTweak.v2rayUri.trim()).host.orEmpty() }
                     .getOrDefault("")
@@ -169,27 +188,55 @@ class AtNetVpnService : VpnService() {
             } else {
                 443
             }
-            val targetHost = if (selectedTweak.v2rayUseUri) {
+            val targetHostRaw = if (selectedTweak.v2rayUseUri) {
                 uriHost
             } else {
                 selectedTweak.v2rayAddress.trim().takeUnless { it == "[host]" }.orEmpty()
             }
-            val targetPort = if (selectedTweak.v2rayUseUri) {
+            val targetPortDefault = if (selectedTweak.v2rayUseUri) {
                 uriPort
             } else {
                 selectedTweak.v2rayPort.takeIf { it > 0 } ?: 443
             }
-            resolvedServer = ServerProfile(
+            val baseV2rayServer = ServerProfile(
                 id = selectedTweak.id,
                 name = selectedTweak.name,
                 countryCode = "UN",
                 isCustom = true,
                 protocol = ProtocolType.V2RAY,
-                host = targetHost,
-                port = targetPort,
-                sslPort = targetPort,
+                host = targetHostRaw,
+                port = targetPortDefault,
+                sslPort = targetPortDefault,
                 v2rayRawUri = if (selectedTweak.v2rayUseUri) selectedTweak.v2rayUri else "",
             )
+            val v2rayHostCandidates = if (!selectedTweak.v2rayUseUri) {
+                baseV2rayServer.parseHostCandidates()
+            } else {
+                emptyList()
+            }
+            candidates = if (v2rayHostCandidates.size > 1) {
+                v2rayHostCandidates.map { (candHost, candPort) ->
+                    val effPort = candPort ?: targetPortDefault
+                    FailoverCandidate(
+                        server = baseV2rayServer.copy(host = candHost, port = effPort, sslPort = effPort),
+                        forceOvpnHost = false,
+                        overrideV2rayTweak = selectedTweak.copy(v2rayAddress = candHost, v2rayPort = effPort),
+                    )
+                }
+            } else {
+                val (singleHost, singlePort) = v2rayHostCandidates.firstOrNull() ?: (targetHostRaw to null)
+                val effPort = singlePort ?: targetPortDefault
+                listOf(
+                    FailoverCandidate(
+                        server = baseV2rayServer.copy(host = singleHost, port = effPort, sslPort = effPort),
+                        forceOvpnHost = false,
+                        overrideV2rayTweak = selectedTweak.copy(
+                            v2rayAddress = singleHost.ifBlank { selectedTweak.v2rayAddress },
+                            v2rayPort = effPort,
+                        ),
+                    ),
+                )
+            }
             displayServerName = selectedTweak.name
         } else {
             val compatibleProtocols = selectedTweak.compatibleProtocols()
@@ -198,6 +245,7 @@ class AtNetVpnService : VpnService() {
             val rawServer = compatibleServers.firstOrNull { it.id == prefs.selectedServerId }
                 ?: concreteCompatible.firstOrNull()
                 ?: compatibleServers.firstOrNull()
+            rawSelectedServer = rawServer
             if (rawServer == null || concreteCompatible.isEmpty()) {
                 val requiredLabel = compatibleProtocols.joinToString(" / ") { it.badgeLabel }
                 val msg = "No $requiredLabel Server configured for '${selectedTweak.name}'. Add a matching server via Custom Setup."
@@ -208,186 +256,375 @@ class AtNetVpnService : VpnService() {
                 stopSelfSafely()
                 return
             }
-            resolvedServer = if (rawServer.isAutoSelect) {
-                resolveBestServer(concreteCompatible, selectedTweak) ?: concreteCompatible.first()
+            candidates = if (rawServer.isAutoSelect) {
+                val ordered = resolveServersByLatency(concreteCompatible)
+                ordered.flatMap { srv -> expandServerCandidates(srv) }
             } else {
-                rawServer
+                expandServerCandidates(rawServer)
             }
-            displayServerName = resolvedServer.name
+            displayServerName = candidates.firstOrNull()?.server?.name ?: rawServer.name
         }
 
-        activeSessionProtocol = resolvedServer.protocol
-        VpnRuntimeState.setSensitiveTerms(
-            listOf(
-                selectedTweak.sniHost,
-                selectedTweak.wsHost,
-                selectedTweak.customPayload,
-                resolvedServer.host.takeIf { selectedTweak.sniHost.contains("[host]") }.orEmpty(),
-            ),
+        registerSensitiveDataForSession(
+            rawServer = rawSelectedServer,
+            candidates = candidates,
+            tweak = selectedTweak,
         )
         if (prefs.wakeLockEnabled) {
             acquireWakeLock()
         }
 
-        VpnRuntimeState.updateTelemetry {
-            it.copy(
-                status = ConnectionStatus.CONNECTING,
-                activeProtocol = resolvedServer.protocol,
-                activeServerName = displayServerName,
-                activeTweakName = selectedTweak.name,
-                bytesUp = 0L,
-                bytesDown = 0L,
-                upSpeedBps = 0L,
-                downSpeedBps = 0L,
-                durationSeconds = 0L,
-                statusDetail = "Validating & starting ${resolvedServer.protocol.badgeLabel}...",
-            )
-        }
+        val maxAttempts = candidates.size.coerceAtLeast(1)
+        for (step in 0 until maxAttempts) {
+            if (userRequestedStop.get() || attemptId != connectAttemptCounter.get()) return
+            val candIdx = Math.floorMod(startIndex + step, candidates.size)
+            activeCandidateCursor = candIdx
+            val candidate = candidates[candIdx]
+            val resolvedServer = candidate.server
+            val effectiveTweak = candidate.overrideV2rayTweak ?: selectedTweak
+            val candidateDisplayName = if (rawSelectedServer?.isAutoSelect == true) {
+                resolvedServer.name
+            } else {
+                displayServerName
+            }
 
-        if (resolvedServer.protocol == ProtocolType.OPENVPN) {
-            try {
-                val ovpnBin = NativeBinaryLocator.findOpenVpnBinary(applicationContext)
-                    ?: throw IllegalStateException("libovpnexec.so/libopenvpn.so failed ELF validation")
-                if (resolvedServer.ovpnRawContent.isBlank() && resolvedServer.host.isBlank()) {
-                    throw IllegalArgumentException("OpenVPN profile (.ovpn) or server host is empty")
-                }
-                val relayPort: Int? = when (selectedTweak.setupMode) {
-                    SetupMode.HTTP_PAYLOAD,
-                    SetupMode.SSL_SNI,
-                    SetupMode.SSL_PAYLOAD,
-                    -> {
-                        val relay = OpenVpnTransportRelay(
-                            vpnService = this,
-                            scope = serviceScope,
-                            onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
-                            onFatalMismatch = { reason -> openVpnEngine?.notifyFatalTransportError(reason) },
-                        )
-                        openVpnRelay = relay
-                        relay.start(resolvedServer, selectedTweak)
-                    }
-                    SetupMode.DNSTT_UDP,
-                    SetupMode.DNSTT_DOH,
-                    -> {
-                        if (resolvedServer.nameserverDomain.isNotBlank() && resolvedServer.publicKey.isNotBlank()) {
-                            val dnsttBin = NativeBinaryLocator.findDnsttBinary(applicationContext)
-                                ?: throw IllegalStateException("libdnstt.so failed ELF/ABI validation")
-                            val dnsttPort = (prefs.v2rayLocalSocksPort.coerceIn(1025, 65520)) + 2
-                            val bugDns = selectedTweak.bugDns.trim()
-                            val transportFlag = when {
-                                bugDns.startsWith("https://", ignoreCase = true) -> listOf("-doh", bugDns)
-                                bugDns.isNotBlank() -> listOf("-udp", if (bugDns.contains(":")) bugDns else "$bugDns:53")
-                                selectedTweak.setupMode == SetupMode.DNSTT_DOH && resolvedServer.dohUrl.isNotBlank() ->
-                                    listOf("-doh", resolvedServer.dohUrl)
-                                else -> listOf("-udp", "${resolvedServer.dnsResolver.ifBlank { "8.8.8.8" }}:53")
-                            }
-                            launchNativeProcess(
-                                listOf(dnsttBin.absolutePath) +
-                                    transportFlag +
-                                    listOf("-pubkey", resolvedServer.publicKey, resolvedServer.nameserverDomain, "127.0.0.1:$dnsttPort"),
-                                "DNSTT-OVPN",
-                            )
-                            waitForLocalTcpPort("127.0.0.1", dnsttPort, timeoutMs = 5_000L)
-                            dnsttPort
-                        } else {
-                            null
-                        }
-                    }
-                    else -> null
-                }
+            activeSessionProtocol = resolvedServer.protocol
+            if (candidates.size > 1 && (step > 0 || startIndex > 0)) {
+                VpnRuntimeState.log(
+                    LogLevel.INFO,
+                    "Failover server slot ${candIdx + 1}/${candidates.size}: $candidateDisplayName",
+                    LogStyle.READY_ORANGE,
+                )
+            }
 
-                val engine = OpenVpnManagementEngine(
-                    vpnService = this,
-                    scope = serviceScope,
-                    onTrafficBytes = { upBytes, downBytes ->
-                        totalUp.set(upBytes)
-                        totalDown.set(downBytes)
-                    },
-                    onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
-                    onConnectionLost = { reason ->
-                        serviceScope.launch {
-                            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.CONNECTED) {
-                                cleanupActiveTunnel()
-                                VpnRuntimeState.updateTelemetry {
-                                    it.copy(
-                                        status = ConnectionStatus.ERROR,
-                                        upSpeedBps = 0L,
-                                        downSpeedBps = 0L,
-                                        statusDetail = reason,
-                                    )
-                                }
-                                stopSelfSafely()
-                            }
-                        }
+            VpnRuntimeState.updateTelemetry {
+                it.copy(
+                    status = ConnectionStatus.CONNECTING,
+                    activeProtocol = resolvedServer.protocol,
+                    activeServerName = candidateDisplayName,
+                    activeTweakName = effectiveTweak.name,
+                    bytesUp = 0L,
+                    bytesDown = 0L,
+                    upSpeedBps = 0L,
+                    downSpeedBps = 0L,
+                    durationSeconds = 0L,
+                    statusDetail = if (candidates.size > 1) {
+                        "Connecting ${resolvedServer.protocol.badgeLabel} (${candIdx + 1}/${candidates.size})..."
+                    } else {
+                        "Validating & starting ${resolvedServer.protocol.badgeLabel}..."
                     },
                 )
-                openVpnEngine = engine
-                val assignedIp = withTimeout(35_000L) {
-                    engine.start(ovpnBin, resolvedServer, selectedTweak, prefs, localRelayPort = relayPort)
-                }
-                val ovpnRemote = com.example.data.converter.OpenVpnConfigNormalizer
-                    .extractRemoteEndpoint(resolvedServer.ovpnRawContent)
-                val pingPort = when {
-                    selectedTweak.setupMode == SetupMode.SSL_SNI ->
-                        resolvedServer.sslPort.takeIf { it > 0 } ?: 443
-                    selectedTweak.setupMode == SetupMode.SSL_PAYLOAD ->
-                        selectedTweak.remoteProxyPort.takeIf { it > 0 }
-                            ?: resolvedServer.sslPort.takeIf { it > 0 }
-                            ?: 443
-                    ovpnRemote?.port != null && resolvedServer.tcpPort == 110 -> ovpnRemote.port
-                    resolvedServer.tcpPort > 0 -> resolvedServer.tcpPort
-                    else -> resolvedServer.port
-                }
-                val pingHost = ovpnRemote?.host?.takeIf { it.isNotBlank() && resolvedServer.host.isBlank() }
-                    ?: resolvedServer.host
-                val ping = PublicIpChecker.measureTcpLatency(pingHost, pingPort)
-                VpnRuntimeState.updateTelemetry {
-                    it.copy(
-                        status = ConnectionStatus.CONNECTED,
-                        tunnelIp = assignedIp,
-                        latencyMs = ping,
-                        statusDetail = "Connected (OpenVPN)",
+            }
+
+            val attemptFailure = try {
+                if (resolvedServer.protocol == ProtocolType.OPENVPN) {
+                    connectOpenVpnCandidate(
+                        resolvedServer = resolvedServer,
+                        selectedTweak = effectiveTweak,
+                        forceOvpnHost = candidate.forceOvpnHost,
+                        prefs = prefs,
                     )
+                    return
+                } else {
+                    connectTunBasedCandidate(
+                        resolvedServer = resolvedServer,
+                        selectedTweak = effectiveTweak,
+                        prefs = prefs,
+                        caps = caps,
+                    )
+                    return
                 }
-                VpnRuntimeState.emitConnectionNotice(ProtocolType.OPENVPN, ping)
-                promoteToForeground("Connected • OpenVPN")
-                serviceScope.launch {
-                    val ipInfo = PublicIpChecker.fetchPublicIp()
-                    if (ipInfo != null) {
-                        VpnRuntimeState.updateTelemetry {
-                            it.copy(publicIp = ipInfo.ip, publicLocation = ipInfo.country)
-                        }
-                    }
-                }
-                startTelemetryLoop(prefs.remainingMillis)
-                return
             } catch (timeout: TimeoutCancellationException) {
-                if (attemptId != connectAttemptCounter.get()) return
-                val errMsg = "OpenVPN handshake timed out (35s)"
-                VpnRuntimeState.log(LogLevel.ERROR, errMsg, LogStyle.ERROR)
-                cleanupActiveTunnel()
-                VpnRuntimeState.updateTelemetry {
-                    it.copy(status = ConnectionStatus.ERROR, statusDetail = errMsg)
-                }
-                stopSelfSafely()
-                return
+                timeout
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (t: Throwable) {
-                if (attemptId != connectAttemptCounter.get()) return
-                val errMsg = t.message ?: t.javaClass.simpleName
-                VpnRuntimeState.log(LogLevel.ERROR, "OpenVPN startup error: $errMsg", LogStyle.ERROR)
-                cleanupActiveTunnel()
+                t
+            }
+
+            if (userRequestedStop.get() || attemptId != connectAttemptCounter.get()) return
+            val errMsg = when (attemptFailure) {
+                is TimeoutCancellationException ->
+                    "${resolvedServer.protocol.badgeLabel} connection timed out"
+                else ->
+                    attemptFailure.message ?: attemptFailure.javaClass.simpleName
+            }
+            val prefix = if (resolvedServer.protocol == ProtocolType.OPENVPN) {
+                "OpenVPN startup error"
+            } else {
+                "Connection error"
+            }
+            VpnRuntimeState.log(LogLevel.ERROR, "$prefix: $errMsg", LogStyle.ERROR)
+
+            val nonRetryable = isNonRetryableStartupError(errMsg)
+            if (step < maxAttempts - 1 && !nonRetryable && !userRequestedStop.get() && attemptId == connectAttemptCounter.get()) {
+                val nextSlot = Math.floorMod(candIdx + 1, candidates.size)
+                VpnRuntimeState.log(
+                    LogLevel.WARN,
+                    "Connection failed ($errMsg). Switching to server host ${nextSlot + 1}/${candidates.size} & auto-reconnecting...",
+                    LogStyle.READY_ORANGE,
+                )
+                cleanupActiveTunnel(clearSensitive = false)
                 VpnRuntimeState.updateTelemetry {
                     it.copy(
-                        status = ConnectionStatus.ERROR,
-                        statusDetail = errMsg,
+                        status = ConnectionStatus.CONNECTING,
+                        upSpeedBps = 0L,
+                        downSpeedBps = 0L,
+                        statusDetail = "Switching server & reconnecting...",
                     )
                 }
-                stopSelfSafely()
-                return
+                delay(1200L)
+                continue
+            }
+
+            cleanupActiveTunnel(clearSensitive = true)
+            VpnRuntimeState.updateTelemetry {
+                it.copy(
+                    status = ConnectionStatus.ERROR,
+                    upSpeedBps = 0L,
+                    downSpeedBps = 0L,
+                    statusDetail = errMsg,
+                )
+            }
+            stopSelfSafely()
+            return
+        }
+    }
+
+    private fun isNonRetryableStartupError(errMsg: String): Boolean {
+        return errMsg.contains("AUTH_FAILED", ignoreCase = true) ||
+            errMsg.contains("authentication failed", ignoreCase = true) ||
+            errMsg.contains("Options error:", ignoreCase = true) ||
+            errMsg.contains("failed ELF", ignoreCase = true) ||
+            errMsg.contains("is empty", ignoreCase = true) ||
+            errMsg.contains("requires Slow DNS", ignoreCase = true)
+    }
+
+    private fun expandServerCandidates(server: ServerProfile): List<FailoverCandidate> {
+        val parsed = server.parseHostCandidates()
+        if (parsed.size > 1) {
+            return parsed.indices.map { idx ->
+                FailoverCandidate(
+                    server = server.withSelectedHostCandidate(idx),
+                    forceOvpnHost = true,
+                )
             }
         }
+        return listOf(
+            FailoverCandidate(
+                server = server.withSelectedHostCandidate(0),
+                forceOvpnHost = false,
+            ),
+        )
+    }
 
+    private fun registerSensitiveDataForSession(
+        rawServer: ServerProfile?,
+        candidates: List<FailoverCandidate>,
+        tweak: TweakProfile,
+    ) {
+        val allServers = buildList {
+            if (rawServer != null) add(rawServer)
+            candidates.forEach { add(it.server) }
+        }
+        val ovpnRemotes = allServers.flatMap { srv ->
+            if (srv.ovpnRawContent.isNotBlank()) {
+                OpenVpnConfigNormalizer.summarizeProfile(srv.ovpnRawContent).remotes
+            } else {
+                emptyList()
+            }
+        }
+        val renderedPayloadStrings = buildList {
+            if (tweak.customPayload.isNotBlank()) {
+                for (cand in candidates) {
+                    val effTweak = cand.overrideV2rayTweak ?: tweak
+                    runCatching {
+                        val segments = PayloadFormatter.formatPayloadSegments(
+                            template = effTweak.customPayload,
+                            server = cand.server,
+                            tweak = effTweak,
+                        )
+                        segments.forEach { seg ->
+                            val txt = String(seg, Charsets.ISO_8859_1).trim()
+                            if (txt.isNotBlank()) add(txt)
+                        }
+                    }
+                }
+            }
+        }
+        val terms = buildList {
+            allServers.forEach { srv ->
+                add(srv.host)
+                add(srv.nameserverDomain)
+                add(srv.v2rayRawUri)
+                srv.parseHostCandidates().forEach { (h, _) -> add(h) }
+            }
+            ovpnRemotes.forEach { ep -> add(ep.host) }
+            add(tweak.remoteProxyHost)
+            add(tweak.sniHost)
+            add(tweak.wsHost)
+            add(tweak.v2rayAddress)
+            add(tweak.v2rayUri)
+            add(tweak.customPayload)
+            candidates.forEach { cand ->
+                val effTweak = cand.overrideV2rayTweak ?: tweak
+                if (effTweak.sniHost.isNotBlank()) {
+                    add(PayloadFormatter.resolveSniRotation(effTweak.sniHost, cand.server.host))
+                }
+            }
+            addAll(renderedPayloadStrings)
+        }
+        val ports = buildSet {
+            if (tweak.remoteProxyPort in 1..65535) add(tweak.remoteProxyPort)
+            if (tweak.v2rayPort in 1..65535) add(tweak.v2rayPort)
+            allServers.forEach { srv ->
+                listOf(srv.port, srv.tcpPort, srv.sslPort, srv.udpPort).forEach { p ->
+                    if (p in 1..65535) add(p)
+                }
+                srv.parseHostCandidates().forEach { (_, parsedPort) ->
+                    if (parsedPort != null && parsedPort in 1..65535) add(parsedPort)
+                }
+            }
+            ovpnRemotes.forEach { ep ->
+                ep.port?.takeIf { it in 1..65535 }?.let { add(it) }
+            }
+        }
+        val credentials = buildList {
+            allServers.forEach { srv ->
+                add(srv.username)
+                add(srv.password)
+                add(srv.obfsPassword)
+            }
+            add(tweak.v2rayUuid)
+        }
+        VpnRuntimeState.setSensitiveTerms(
+            terms = terms,
+            ports = ports,
+            credentials = credentials,
+        )
+    }
+
+    private suspend fun connectOpenVpnCandidate(
+        resolvedServer: ServerProfile,
+        selectedTweak: TweakProfile,
+        forceOvpnHost: Boolean,
+        prefs: AppPreferences,
+    ) {
+        val ovpnBin = NativeBinaryLocator.findOpenVpnBinary(applicationContext)
+            ?: throw IllegalStateException("libovpnexec.so/libopenvpn.so failed ELF validation")
+        if (resolvedServer.ovpnRawContent.isBlank() && resolvedServer.host.isBlank()) {
+            throw IllegalArgumentException("OpenVPN profile (.ovpn) or server host is empty")
+        }
+        val relayPort: Int? = when (selectedTweak.setupMode) {
+            SetupMode.HTTP_PAYLOAD,
+            SetupMode.SSL_SNI,
+            SetupMode.SSL_PAYLOAD,
+            -> {
+                val relay = OpenVpnTransportRelay(
+                    vpnService = this,
+                    scope = serviceScope,
+                    onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
+                    onFatalMismatch = { reason -> openVpnEngine?.notifyFatalTransportError(reason) },
+                )
+                openVpnRelay = relay
+                relay.start(resolvedServer, selectedTweak)
+            }
+            SetupMode.DNSTT_UDP,
+            SetupMode.DNSTT_DOH,
+            -> {
+                if (resolvedServer.nameserverDomain.isNotBlank() && resolvedServer.publicKey.isNotBlank()) {
+                    val dnsttBin = NativeBinaryLocator.findDnsttBinary(applicationContext)
+                        ?: throw IllegalStateException("libdnstt.so failed ELF/ABI validation")
+                    val dnsttPort = (prefs.v2rayLocalSocksPort.coerceIn(1025, 65520)) + 2
+                    val bugDns = selectedTweak.bugDns.trim()
+                    val transportFlag = when {
+                        bugDns.startsWith("https://", ignoreCase = true) -> listOf("-doh", bugDns)
+                        bugDns.isNotBlank() -> listOf("-udp", if (bugDns.contains(":")) bugDns else "$bugDns:53")
+                        selectedTweak.setupMode == SetupMode.DNSTT_DOH && resolvedServer.dohUrl.isNotBlank() ->
+                            listOf("-doh", resolvedServer.dohUrl)
+                        else -> listOf("-udp", "${resolvedServer.dnsResolver.ifBlank { "8.8.8.8" }}:53")
+                    }
+                    launchNativeProcess(
+                        listOf(dnsttBin.absolutePath) +
+                            transportFlag +
+                            listOf("-pubkey", resolvedServer.publicKey, resolvedServer.nameserverDomain, "127.0.0.1:$dnsttPort"),
+                        "DNSTT-OVPN",
+                    )
+                    waitForLocalTcpPort("127.0.0.1", dnsttPort, timeoutMs = 5_000L)
+                    dnsttPort
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+
+        val engine = OpenVpnManagementEngine(
+            vpnService = this,
+            scope = serviceScope,
+            onTrafficBytes = { upBytes, downBytes ->
+                totalUp.set(upBytes)
+                totalDown.set(downBytes)
+            },
+            onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
+            onConnectionLost = { reason -> triggerAutoReconnectOnDrop(reason) },
+        )
+        openVpnEngine = engine
+        val assignedIp = withTimeout(35_000L) {
+            engine.start(
+                ovpnExecBinary = ovpnBin,
+                server = resolvedServer,
+                tweak = selectedTweak,
+                prefs = prefs,
+                localRelayPort = relayPort,
+                forceOverrideRemoteHost = forceOvpnHost,
+            )
+        }
+        val ovpnRemote = OpenVpnConfigNormalizer.extractRemoteEndpoint(resolvedServer.ovpnRawContent)
+        val pingPort = when {
+            selectedTweak.setupMode == SetupMode.SSL_SNI ->
+                resolvedServer.sslPort.takeIf { it > 0 } ?: 443
+            selectedTweak.setupMode == SetupMode.SSL_PAYLOAD ->
+                selectedTweak.remoteProxyPort.takeIf { it > 0 }
+                    ?: resolvedServer.sslPort.takeIf { it > 0 }
+                    ?: 443
+            ovpnRemote?.port != null && resolvedServer.tcpPort == 110 -> ovpnRemote.port
+            resolvedServer.tcpPort > 0 -> resolvedServer.tcpPort
+            else -> resolvedServer.port
+        }
+        val pingHost = if (forceOvpnHost) {
+            resolvedServer.host
+        } else {
+            ovpnRemote?.host?.takeIf { it.isNotBlank() && resolvedServer.host.isBlank() } ?: resolvedServer.host
+        }
+        val ping = PublicIpChecker.measureTcpLatency(pingHost, pingPort)
+        VpnRuntimeState.updateTelemetry {
+            it.copy(
+                status = ConnectionStatus.CONNECTED,
+                tunnelIp = assignedIp,
+                latencyMs = ping,
+                statusDetail = "Connected (OpenVPN)",
+            )
+        }
+        VpnRuntimeState.emitConnectionNotice(ProtocolType.OPENVPN, ping)
+        promoteToForeground("Connected • OpenVPN")
+        serviceScope.launch {
+            val ipInfo = PublicIpChecker.fetchPublicIp()
+            if (ipInfo != null) {
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(publicIp = ipInfo.ip, publicLocation = ipInfo.country)
+                }
+            }
+        }
+        startTelemetryLoop(prefs.remainingMillis)
+    }
+
+    private suspend fun connectTunBasedCandidate(
+        resolvedServer: ServerProfile,
+        selectedTweak: TweakProfile,
+        prefs: AppPreferences,
+        caps: NativeCapabilities,
+    ) {
         val isSshSession = resolvedServer.protocol == ProtocolType.SSH
         if (!isSshSession) {
             val networkType = IpHunterTool.detectNetworkTransportLabel(applicationContext)
@@ -399,56 +636,14 @@ class AtNetVpnService : VpnService() {
             }
         }
 
-        val upstreamSocksPort: Int?
-        try {
-            upstreamSocksPort = startProtocolCore(resolvedServer, selectedTweak, prefs, caps)
-        } catch (timeout: TimeoutCancellationException) {
-            if (attemptId != connectAttemptCounter.get()) return
-            val errMsg = "${resolvedServer.protocol.badgeLabel} connection timed out"
-            VpnRuntimeState.log(LogLevel.ERROR, errMsg, LogStyle.ERROR)
-            cleanupActiveTunnel()
-            VpnRuntimeState.updateTelemetry {
-                it.copy(status = ConnectionStatus.ERROR, statusDetail = errMsg)
-            }
-            stopSelfSafely()
-            return
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (t: Throwable) {
-            if (attemptId != connectAttemptCounter.get()) return
-            val errMsg = t.message ?: t.javaClass.simpleName
-            VpnRuntimeState.log(LogLevel.ERROR, "Connection error: $errMsg", LogStyle.ERROR)
-            cleanupActiveTunnel()
-            VpnRuntimeState.updateTelemetry {
-                it.copy(
-                    status = ConnectionStatus.ERROR,
-                    statusDetail = errMsg,
-                )
-            }
-            stopSelfSafely()
-            return
-        }
+        val upstreamSocksPort = startProtocolCore(resolvedServer, selectedTweak, prefs, caps)
         VpnTetheringProxy.setUpstreamSocksPort(upstreamSocksPort)
 
         if (upstreamSocksPort == null) {
-            val msg = "No local SOCKS5 upstream available from built-in jniLibs core"
-            VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
-            cleanupActiveTunnel()
-            VpnRuntimeState.updateTelemetry {
-                it.copy(status = ConnectionStatus.ERROR, statusDetail = msg)
-            }
-            stopSelfSafely()
-            return
+            throw IllegalStateException("No local SOCKS5 upstream available from built-in jniLibs core")
         }
         if (!TProxyService.isLibraryLoaded || !caps.hasHevSocks5Tunnel) {
-            val msg = "Built-in libhev-socks5-tunnel.so failed to load (${TProxyService.loadError ?: "missing in jniLibs"})"
-            VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
-            cleanupActiveTunnel()
-            VpnRuntimeState.updateTelemetry {
-                it.copy(status = ConnectionStatus.ERROR, statusDetail = msg)
-            }
-            stopSelfSafely()
-            return
+            throw IllegalStateException("Built-in libhev-socks5-tunnel.so failed to load (${TProxyService.loadError ?: "missing in jniLibs"})")
         }
 
         val useMapDns = true
@@ -464,17 +659,7 @@ class AtNetVpnService : VpnService() {
         }
 
         val tun = establishTunInterface(prefs, useMapDns = useMapDns)
-        if (tun == null) {
-            VpnRuntimeState.updateTelemetry {
-                it.copy(
-                    status = ConnectionStatus.ERROR,
-                    statusDetail = "Failed to establish Android TUN interface",
-                )
-            }
-            VpnRuntimeState.log(LogLevel.ERROR, "VpnService.Builder.establish() returned null", LogStyle.ERROR)
-            stopSelfSafely()
-            return
-        }
+            ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
         tunInterface = tun
 
         val startedTun = startHevSocks5Tunnel(
@@ -484,14 +669,7 @@ class AtNetVpnService : VpnService() {
             enableMapDns = useMapDns,
         )
         if (!startedTun) {
-            val msg = "libhev-socks5-tunnel.so failed to start TUN service"
-            VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
-            cleanupActiveTunnel()
-            VpnRuntimeState.updateTelemetry {
-                it.copy(status = ConnectionStatus.ERROR, statusDetail = msg)
-            }
-            stopSelfSafely()
-            return
+            throw IllegalStateException("libhev-socks5-tunnel.so failed to start TUN service")
         }
 
         if (isSshSession) {
@@ -534,6 +712,49 @@ class AtNetVpnService : VpnService() {
         startTelemetryLoop(prefs.remainingMillis)
     }
 
+    private fun triggerAutoReconnectOnDrop(reason: String) {
+        if (userRequestedStop.get()) return
+        val telemetry = VpnRuntimeState.telemetry.value
+        if (telemetry.status != ConnectionStatus.CONNECTED) return
+        if (liveReconnectCount.incrementAndGet() > 10L) {
+            VpnRuntimeState.log(
+                LogLevel.ERROR,
+                "Auto-reconnect limit reached after repeated drops ($reason)",
+                LogStyle.ERROR,
+            )
+            disconnectVpn("Dropped ($reason)")
+            return
+        }
+        val nextStartIndex = activeCandidateCursor + 1
+        VpnRuntimeState.log(
+            LogLevel.WARN,
+            "Connection dropped ($reason). Auto-switching server & reconnecting...",
+            LogStyle.READY_ORANGE,
+        )
+        val previousJob = connectJob
+        val newAttemptId = connectAttemptCounter.incrementAndGet()
+        connectJob = serviceScope.launch {
+            telemetryJob?.cancel()
+            cleanupActiveTunnel(clearSensitive = false)
+            VpnRuntimeState.updateTelemetry {
+                it.copy(
+                    status = ConnectionStatus.CONNECTING,
+                    upSpeedBps = 0L,
+                    downSpeedBps = 0L,
+                    statusDetail = "Switching server & reconnecting...",
+                )
+            }
+            promoteToForeground("Reconnecting...")
+            runCatching { previousJob?.cancelAndJoin() }
+            if (!userRequestedStop.get() && newAttemptId == connectAttemptCounter.get()) {
+                delay(1200L)
+                if (!userRequestedStop.get() && newAttemptId == connectAttemptCounter.get()) {
+                    connectPipeline(newAttemptId, startIndex = nextStartIndex)
+                }
+            }
+        }
+    }
+
     private fun startHevSocks5Tunnel(
         tun: ParcelFileDescriptor,
         socksPort: Int,
@@ -564,29 +785,22 @@ class AtNetVpnService : VpnService() {
         }
     }
 
-    private suspend fun resolveBestServer(
-        servers: List<ServerProfile>,
-        tweak: TweakProfile,
-    ): ServerProfile? {
-        val allowedProtocols = tweak.compatibleProtocols()
-        val compatible = servers.filter { !it.isAutoSelect && it.protocol in allowedProtocols }
-        if (compatible.isEmpty()) return null
-
-        VpnRuntimeState.log(LogLevel.INFO, "Auto Select probing ${compatible.size} server nodes...")
-        var best = compatible.first()
-        var bestPing = Long.MAX_VALUE
-        for (node in compatible) {
-            val ping = PublicIpChecker.measureTcpLatency(node.host, node.port, timeoutMs = 1500)
-            if (ping != null && ping < bestPing) {
-                bestPing = ping
-                best = node
-            }
-        }
+    private suspend fun resolveServersByLatency(
+        concreteServers: List<ServerProfile>,
+    ): List<ServerProfile> {
+        if (concreteServers.size <= 1) return concreteServers
+        VpnRuntimeState.log(LogLevel.INFO, "Auto Select probing ${concreteServers.size} server nodes...")
+        val scored = concreteServers.map { node ->
+            val firstCandidate = node.withSelectedHostCandidate(0)
+            val ping = PublicIpChecker.measureTcpLatency(firstCandidate.host, firstCandidate.port, timeoutMs = 1500)
+            node to (ping ?: Long.MAX_VALUE)
+        }.sortedBy { it.second }
+        val best = scored.first()
         VpnRuntimeState.log(
             LogLevel.INFO,
-            "Auto Select picked ${best.name} (${if (bestPing < Long.MAX_VALUE) "${bestPing}ms" else "default"})",
+            "Auto Select picked ${best.first.name} (${if (best.second < Long.MAX_VALUE) "${best.second}ms" else "default"})",
         )
-        return best
+        return scored.map { it.first }
     }
 
     private suspend fun startProtocolCore(
@@ -914,6 +1128,35 @@ class AtNetVpnService : VpnService() {
             while (isActive) {
                 delay(1000L)
                 elapsed++
+                if (elapsed == 30L) {
+                    liveReconnectCount.set(0L)
+                }
+
+                val activeProto = activeSessionProtocol
+                val droppedReason = when (activeProto) {
+                    ProtocolType.SSH ->
+                        if (sshEngine?.isSessionConnected() == false) "SSH session dropped" else null
+                    ProtocolType.HYSTERIA2 ->
+                        if (nativeProcess != null && runCatching { nativeProcess?.exitValue() }.isSuccess) {
+                            "UDP Hysteria connection dropped"
+                        } else {
+                            null
+                        }
+                    ProtocolType.DNSTT -> when {
+                        nativeProcess != null && runCatching { nativeProcess?.exitValue() }.isSuccess ->
+                            "DNSTT process exited"
+                        sshEngine != null && sshEngine?.isSessionConnected() == false ->
+                            "DNSTT SSH session dropped"
+                        else -> null
+                    }
+                    ProtocolType.V2RAY ->
+                        if (!XrayCoreBridge.isRunning()) "V2Ray core stopped" else null
+                    ProtocolType.OPENVPN, null -> null
+                }
+                if (droppedReason != null && !userRequestedStop.get()) {
+                    triggerAutoReconnectOnDrop(droppedReason)
+                    break
+                }
 
                 if (nativeTProxyActive) {
                     runCatching {
@@ -951,6 +1194,7 @@ class AtNetVpnService : VpnService() {
                 }
 
                 if (remaining == 0L) {
+                    userRequestedStop.set(true)
                     VpnRuntimeState.log(LogLevel.WARN, "Session time expired. Disconnecting tunnel.")
                     disconnectVpn("Session Expired")
                     break
@@ -960,6 +1204,7 @@ class AtNetVpnService : VpnService() {
     }
 
     private fun disconnectVpn(reason: String) {
+        userRequestedStop.set(true)
         val stoppedProto = activeSessionProtocol
         val hadActiveSession = stoppedProto != null ||
             connectJob?.isActive == true ||
@@ -971,7 +1216,7 @@ class AtNetVpnService : VpnService() {
         connectAttemptCounter.incrementAndGet()
         connectJob?.cancel()
         telemetryJob?.cancel()
-        cleanupActiveTunnel()
+        cleanupActiveTunnel(clearSensitive = true)
         VpnRuntimeState.updateTelemetry {
             it.copy(
                 status = ConnectionStatus.DISCONNECTED,
@@ -988,7 +1233,7 @@ class AtNetVpnService : VpnService() {
         stopSelfSafely()
     }
 
-    private fun cleanupActiveTunnel() {
+    private fun cleanupActiveTunnel(clearSensitive: Boolean = true) {
         VpnTetheringProxy.setUpstreamSocksPort(null)
         val stoppedProto = activeSessionProtocol
         val hadTProxy = nativeTProxyActive
@@ -1017,7 +1262,9 @@ class AtNetVpnService : VpnService() {
         runCatching { tunInterface?.close() }
         tunInterface = null
         releaseWakeLock()
-        VpnRuntimeState.clearSensitiveTerms()
+        if (clearSensitive) {
+            VpnRuntimeState.clearSensitiveTerms()
+        }
     }
 
     private fun acquireWakeLock() {

@@ -355,7 +355,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val results = mutableMapOf<String, Long?>()
             for (srv in _uiState.value.servers) {
                 if (!srv.isAutoSelect && srv.host.isNotBlank()) {
-                    results[srv.id] = PublicIpChecker.measureTcpLatency(srv.host, srv.port, 1800)
+                    val candidates = srv.parseHostCandidates()
+                    var measured: Long? = null
+                    for (idx in candidates.indices) {
+                        val target = srv.withSelectedHostCandidate(idx)
+                        measured = PublicIpChecker.measureTcpLatency(target.host, target.port, 1800)
+                        if (measured != null) break
+                    }
+                    results[srv.id] = measured
                 }
             }
             _uiState.update {

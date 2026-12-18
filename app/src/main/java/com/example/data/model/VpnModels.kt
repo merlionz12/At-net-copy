@@ -125,7 +125,52 @@ data class ServerProfile(
     // V2Ray / Xray
     val v2rayRawUri: String = "",
     val v2rayFullJson: String = "",
-)
+) {
+    fun parseHostCandidates(): List<Pair<String, Int?>> {
+        val raw = host.trim()
+        if (raw.isBlank()) return emptyList()
+        return raw.split('~')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .map { token ->
+                when {
+                    token.startsWith("[") -> {
+                        val close = token.indexOf(']')
+                        if (close > 0) {
+                            val h = token.substring(1, close).trim()
+                            val rest = token.substring(close + 1).trim()
+                            val p = if (rest.startsWith(":")) rest.substring(1).toIntOrNull() else null
+                            h to p
+                        } else {
+                            token to null
+                        }
+                    }
+                    token.count { it == ':' } == 1 -> {
+                        val h = token.substringBefore(':').trim()
+                        val p = token.substringAfter(':').trim().toIntOrNull()
+                        if (p != null && p in 1..65535 && h.isNotBlank()) h to p else token to null
+                    }
+                    else -> token to null
+                }
+            }
+            .filter { it.first.isNotBlank() }
+    }
+
+    fun hasMultipleHosts(): Boolean = parseHostCandidates().size > 1
+
+    fun withSelectedHostCandidate(index: Int): ServerProfile {
+        val candidates = parseHostCandidates()
+        if (candidates.isEmpty()) return this
+        val safeIndex = ((index % candidates.size) + candidates.size) % candidates.size
+        val (chosenHost, chosenPort) = candidates[safeIndex]
+        return copy(
+            host = chosenHost,
+            port = chosenPort ?: port,
+            tcpPort = chosenPort ?: tcpPort,
+            sslPort = chosenPort ?: sslPort,
+        )
+    }
+}
 
 data class TweakProfile(
     val id: String,

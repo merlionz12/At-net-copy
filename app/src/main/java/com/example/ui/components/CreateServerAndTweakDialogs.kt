@@ -338,6 +338,8 @@ fun CustomServerEditorDialog(
                             value = host,
                             onValueChange = { host = it },
                             label = { Text("IP / DNS HOST") },
+                            placeholder = { Text("e.g. server1~server2") },
+                            supportingText = { Text("Separate multiple IPs/hosts with ~ for auto failover") },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -807,7 +809,7 @@ fun CustomServerEditorDialog(
                                 onSave(
                                     ServerProfile(
                                         id = "custom_${UUID.randomUUID()}",
-                                        name = serverName.ifBlank { "${selectedProtocol.badgeLabel} ($parsedHost)" },
+                                        name = serverName.ifBlank { "Custom ${selectedProtocol.badgeLabel} Server" },
                                         countryCode = selectedFlag?.second ?: "UN",
                                         isCustom = true,
                                         protocol = selectedProtocol,
@@ -1210,6 +1212,7 @@ fun CustomTweakEditorDialog(
                                             value = v2rayAddress,
                                             onValueChange = { v2rayAddress = it },
                                             label = { Text("Address") },
+                                            placeholder = { Text("e.g. server1~server2") },
                                             singleLine = true,
                                             modifier = Modifier.weight(1.7f),
                                         )

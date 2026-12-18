@@ -702,6 +702,7 @@ fun AtNetVpnDashboard(
                     if (!uiState.isV2rayMode) {
                         val selectedServer = uiState.selectedServer
                         val requiredProto = uiState.compatibleProtocols.singleOrNull()
+                        val hostCount = selectedServer?.parseHostCandidates()?.size ?: 0
                         SelectorCard(
                             testTag = "server_selector_card",
                             title = selectedServer?.name ?: "Select ${requiredProto?.badgeLabel ?: ""} Server".replace("  ", " "),
@@ -709,7 +710,19 @@ fun AtNetVpnDashboard(
                                 selectedServer == null && requiredProto != null ->
                                     "Tap to add ${requiredProto.badgeLabel} Server"
                                 selectedServer == null -> "Tap to add Custom Server"
-                                else -> "${selectedServer.protocol.badgeLabel} • ${selectedServer.host.ifBlank { "Profile" }}:${selectedServer.port}"
+                                selectedServer.isAutoSelect -> "Auto probes fastest server"
+                                else -> buildString {
+                                    append(selectedServer.protocol.badgeLabel)
+                                    if (selectedServer.serverType.isNotBlank()) {
+                                        append(" • ${selectedServer.serverType}")
+                                    }
+                                    if (selectedServer.countryCode.isNotBlank() && selectedServer.countryCode != "UN") {
+                                        append(" • ${selectedServer.countryCode}")
+                                    }
+                                    if (hostCount > 1) {
+                                        append(" • $hostCount Hosts")
+                                    }
+                                }
                             },
                             leadingIcon = {
                                 Box(

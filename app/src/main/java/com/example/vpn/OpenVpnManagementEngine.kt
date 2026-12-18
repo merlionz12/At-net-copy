@@ -65,6 +65,8 @@ class OpenVpnManagementEngine(
     private var activeTargetPort: Int = 443
     private var activeSetupMode: SetupMode = SetupMode.DIRECT
     private var loggedSessionActive = false
+    private var hasReachedConnected = false
+    private val connectionLostReported = AtomicBoolean(false)
     private var lastFatalReason: String? = null
     private val recentLogs = LinkedHashSet<String>()
 
@@ -99,6 +101,7 @@ class OpenVpnManagementEngine(
         tweak: TweakProfile,
         prefs: AppPreferences,
         localRelayPort: Int? = null,
+        forceOverrideRemoteHost: Boolean = false,
     ): String {
         activeRelayPort = localRelayPort
         activeSetupMode = tweak.setupMode
@@ -109,12 +112,14 @@ class OpenVpnManagementEngine(
             else -> server.port.takeIf { it > 0 } ?: server.tcpPort.takeIf { it > 0 } ?: 1194
         }
         loggedSessionActive = false
+        hasReachedConnected = false
+        connectionLostReported.set(false)
         synchronized(recentLogs) { recentLogs.clear() }
         val mgmtSocketFile = File(vpnService.cacheDir, "mgmtsocket")
         runCatching { if (mgmtSocketFile.exists()) mgmtSocketFile.delete() }
 
         val ovpnFile = File(vpnService.filesDir, "active_profile.ovpn")
-        ovpnFile.writeText(buildEffectiveOvpnConfig(server, tweak, localRelayPort))
+        ovpnFile.writeText(buildEffectiveOvpnConfig(server, tweak, localRelayPort, forceOverrideRemoteHost))
 
         val boundLocal = LocalSocket()
         var tries = 8
@@ -216,7 +221,7 @@ class OpenVpnManagementEngine(
                 )
             } else if (!stopped.get()) {
                 onLog(LogLevel.WARN, reason, LogStyle.WARNING)
-                onConnectionLost(reason)
+                notifyDropOnce(reason)
             }
         }
 
@@ -387,6 +392,7 @@ class OpenVpnManagementEngine(
                         emitUniqueProtocolLog(LogLevel.PROTOCOL, "ASSIGN_IP", LogStyle.DEFAULT)
                     }
                     "CONNECTED" -> {
+                        hasReachedConnected = true
                         if (!loggedSessionActive) {
                             loggedSessionActive = true
                             emitUniqueProtocolLog(LogLevel.PROTOCOL, "Session is ACTIVE", LogStyle.DEFAULT)
@@ -397,10 +403,16 @@ class OpenVpnManagementEngine(
                     "RECONNECTING" -> {
                         val suffix = if (detail.isNotBlank()) " ($detail)" else ""
                         onLog(LogLevel.WARN, "RECONNECTING$suffix", LogStyle.READY_ORANGE)
+                        if (hasReachedConnected && !stopped.get()) {
+                            notifyDropOnce(detail.ifBlank { "OpenVPN connection reset" })
+                        }
                     }
                     "EXITING" -> {
                         val suffix = if (detail.isNotBlank()) " ($detail)" else ""
                         onLog(LogLevel.WARN, "EXITING$suffix", LogStyle.WARNING)
+                        if (hasReachedConnected && !stopped.get()) {
+                            notifyDropOnce(detail.ifBlank { "OpenVPN exited" })
+                        }
                     }
                     else -> {
                         val lineText = if (detail.isNotBlank()) "$stateName ($detail)" else stateName
@@ -471,7 +483,7 @@ class OpenVpnManagementEngine(
                 if (!tunReady.isCompleted) {
                     tunReady.complete(Result.failure(IllegalStateException(reason)))
                 } else if (!stopped.get()) {
-                    onConnectionLost(reason)
+                    notifyDropOnce(reason)
                 }
             }
             return
@@ -570,7 +582,7 @@ class OpenVpnManagementEngine(
                 }
             }
             "PERSIST_TUN_ACTION" -> {
-                status = "open"
+                status = "OPEN_BEFORE_CLOSE"
             }
             "OPENTUN" -> {
                 val tunPfd = buildAndEstablishTun(prefs)
@@ -686,12 +698,18 @@ class OpenVpnManagementEngine(
         }
     }
 
+    private fun notifyDropOnce(reason: String) {
+        if (!stopped.get() && connectionLostReported.compareAndSet(false, true)) {
+            onConnectionLost(reason)
+        }
+    }
+
     fun notifyFatalTransportError(reason: String) {
         lastFatalReason = reason
         if (!tunReady.isCompleted) {
             tunReady.complete(Result.failure(IllegalStateException(reason)))
         } else if (!stopped.get()) {
-            onConnectionLost(reason)
+            notifyDropOnce(reason)
         }
         stop()
     }
@@ -727,8 +745,9 @@ class OpenVpnManagementEngine(
             server: ServerProfile,
             tweak: TweakProfile,
             localRelayPort: Int? = null,
+            forceTargetHost: Boolean = false,
         ): String =
-            OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak, localRelayPort)
+            OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, tweak, localRelayPort, forceTargetHost)
 
         internal fun cleanMachineLogLine(raw: String): String {
             // Strip `--machine-readable-output` epoch/flag prefix like `1700000000.123456 1a `
@@ -770,7 +789,9 @@ class OpenVpnManagementEngine(
                     clean.startsWith("Initialization Sequence Completed", ignoreCase = true) ->
                     ""
                 clean.startsWith("TCP connection established with", ignoreCase = true) ->
-                    if (viaHttpProxy) "" else clean.replace(Regex("\\[[^\\]]+\\]"), "[****************]")
+                    if (viaHttpProxy) "" else clean
+                        .replace(Regex("\\[[^\\]]+\\]"), "[****************]")
+                        .replace(Regex(":\\d+\\b"), ":****")
                 clean.startsWith("Local Options String (VER=V4):", ignoreCase = true) -> {
                     val raw = clean.substringAfter(':').trim().trim('\'')
                     "Tunnel Options:$raw"
@@ -784,13 +805,15 @@ class OpenVpnManagementEngine(
                     if (viaHttpProxy) {
                         ""
                     } else {
-                        "Connecting to [****************]:$targetPort via TCPv4"
+                        "Connecting to [****************]:**** via TCPv4"
                     }
                 clean.startsWith("Connecting to ", ignoreCase = true) ->
                     if (viaHttpProxy && clean.contains("127.0.0.1")) {
                         ""
                     } else {
-                        clean.replace(Regex("\\[[^\\]]+\\]"), "[****************]")
+                        clean
+                            .replace(Regex("\\[[^\\]]+\\]"), "[****************]")
+                            .replace(Regex(":\\d+\\b"), ":****")
                     }
                 clean.startsWith("Data Channel:", ignoreCase = true) ->
                     "PROTOCOL OPTIONS: ${clean.substringAfter(':').trim()}"

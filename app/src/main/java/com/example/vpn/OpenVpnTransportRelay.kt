@@ -73,6 +73,9 @@ class OpenVpnTransportRelay(
                 .forEach { host ->
                     runCatching { InetAddress.getByName(host) }.getOrNull()?.let { addr ->
                         resolvedAddressCache[host] = addr
+                        addr.hostAddress?.takeIf { it.isNotBlank() }?.let { resolvedIp ->
+                            VpnRuntimeState.addSensitiveTerms(listOf(resolvedIp))
+                        }
                     }
                 }
         }
@@ -160,6 +163,13 @@ class OpenVpnTransportRelay(
                     val proxyPort = resolvedCustomProxy.second
                     inspectedRemotePort = proxyPort
 
+                    if (!tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
+                        onLog(
+                            LogLevel.PROTOCOL,
+                            "[Proxy Server]: Connecting to ${maskHost(proxyHost)}:${maskPort(proxyPort)}",
+                            LogStyle.DEFAULT,
+                        )
+                    }
                     onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
                     val raw = openProtectedTcp(proxyHost, proxyPort)
                     upstream = raw
@@ -364,6 +374,9 @@ class OpenVpnTransportRelay(
         val resolved = runCatching { InetAddress.getByName(clean) }.getOrNull()
         if (resolved != null) {
             resolvedAddressCache[clean] = resolved
+            resolved.hostAddress?.takeIf { it.isNotBlank() }?.let { resolvedIp ->
+                VpnRuntimeState.addSensitiveTerms(listOf(resolvedIp))
+            }
             return InetSocketAddress(resolved, port)
         }
         return InetSocketAddress(clean, port)
@@ -442,7 +455,7 @@ class OpenVpnTransportRelay(
         try {
             sslSocket.startHandshake()
         } catch (t: Throwable) {
-            val reason = "TLS handshake failed (${tlsVersion.ifBlank { "TLS" }} on port $port): ${t.message ?: t.javaClass.simpleName}"
+            val reason = "TLS handshake failed (${tlsVersion.ifBlank { "TLS" }} on port ${maskPort(port)}): ${t.message ?: t.javaClass.simpleName}"
             onLog(LogLevel.ERROR, reason, LogStyle.ERROR)
             if (t is javax.net.ssl.SSLHandshakeException) {
                 onFatalMismatch(reason)
@@ -554,7 +567,7 @@ class OpenVpnTransportRelay(
             .orEmpty()
             .trim()
         if (preview.startsWith("SSH-")) {
-            val msg = "Port $port returned SSH ($preview) instead of OpenVPN — set Server SSL/TCP Port to your OpenVPN port or switch to an SSH tweak"
+            val msg = "Port ${maskPort(port)} returned SSH ($preview) instead of OpenVPN — set Server SSL/TCP Port to your OpenVPN port or switch to an SSH tweak"
             onLog(LogLevel.ERROR, msg, LogStyle.ERROR)
             onFatalMismatch(msg)
         } else {
@@ -870,6 +883,8 @@ class OpenVpnTransportRelay(
             val len = host.trim().length.coerceIn(8, 18)
             return "*".repeat(len)
         }
+
+        internal fun maskPort(port: Int): String = "****"
 
         internal fun startsWithHttpResponse(bytes: ByteArray): Boolean {
             if (bytes.size < 5) return false

@@ -32,8 +32,6 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Properties
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -63,6 +61,8 @@ class SshTunnelEngine(
     private var injectorServer: ServerSocket? = null
     private var acceptJob: Job? = null
     private var injectorJob: Job? = null
+
+    fun isSessionConnected(): Boolean = !stopped.get() && (session?.isConnected == true)
 
     fun start(
         server: ServerProfile,
@@ -123,6 +123,14 @@ class SshTunnelEngine(
 
         val sshUser = server.username.ifBlank { "root" }
         val sshHost = server.host.ifBlank { connectHost }
+
+        val resolvedIps = listOf(connectHost, sshHost)
+            .filter { it.isNotBlank() && it != "127.0.0.1" }
+            .distinct()
+            .mapNotNull { host -> runCatching { InetAddress.getByName(host).hostAddress }.getOrNull() }
+        if (resolvedIps.isNotEmpty()) {
+            VpnRuntimeState.addSensitiveTerms(resolvedIps)
+        }
 
         val jsch = JSch()
         jsch.hostKeyRepository = object : HostKeyRepository {
@@ -287,7 +295,7 @@ class SshTunnelEngine(
             if (usesProxyTarget || tweak.setupMode == SetupMode.HTTP_PAYLOAD || tweak.setupMode == SetupMode.SSL_PAYLOAD) {
                 onLog(
                     LogLevel.PROTOCOL,
-                    "[Proxy Server]: Connecting to ${maskHost(connectHost)}:$connectPort",
+                    "[Proxy Server]: Connecting to ${maskHost(connectHost)}:${maskPort(connectPort)}",
                     LogStyle.DEFAULT,
                 )
             }
@@ -456,11 +464,13 @@ class SshTunnelEngine(
         }
 
         val sslSocket = factory.createSocket(rawSocket, host, port, true) as SSLSocket
-        if (sni.isNotBlank() && !isNumericIp(sni)) {
+        if (sni.isNotBlank()) {
             onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> ${maskHost(sni)}", LogStyle.DEFAULT)
-            val params: SSLParameters = sslSocket.sslParameters
-            params.serverNames = listOf(SNIHostName(sni))
-            sslSocket.sslParameters = params
+            if (!isNumericIp(sni)) {
+                val params: SSLParameters = sslSocket.sslParameters
+                params.serverNames = listOf(SNIHostName(sni))
+                sslSocket.sslParameters = params
+            }
         }
         sslSocket.enabledProtocols = OpenVpnTransportRelay.resolveEnabledTlsProtocols(
             requestedVersion = tlsVersion,
@@ -472,15 +482,28 @@ class SshTunnelEngine(
             "Enabled Protocols: ${sslSocket.enabledProtocols.joinToString(", ")}",
             LogStyle.DEFAULT,
         )
-        val latch = CountDownLatch(1)
+        val loggedHandshake = AtomicBoolean(false)
         sslSocket.addHandshakeCompletedListener { event ->
-            val cipherSuite = event.session?.cipherSuite ?: sslSocket.session.cipherSuite
-            onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
-            onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
-            latch.countDown()
+            if (loggedHandshake.compareAndSet(false, true)) {
+                val cipherSuite = event.session?.cipherSuite ?: sslSocket.session.cipherSuite
+                onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
+                onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
+            }
         }
-        sslSocket.startHandshake()
-        latch.await(150, TimeUnit.MILLISECONDS)
+        try {
+            sslSocket.startHandshake()
+        } catch (t: Throwable) {
+            val reason = "TLS handshake failed (${tlsVersion.ifBlank { "TLS" }} on port ${maskPort(port)}): ${t.message ?: t.javaClass.simpleName}"
+            onLog(LogLevel.ERROR, reason, LogStyle.ERROR)
+            throw t
+        }
+        if (loggedHandshake.compareAndSet(false, true)) {
+            val cipherSuite = runCatching { sslSocket.session?.cipherSuite }.getOrNull().orEmpty()
+            if (cipherSuite.isNotBlank()) {
+                onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
+            }
+            onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
+        }
         return sslSocket
     }
 
@@ -736,6 +759,8 @@ class SshTunnelEngine(
             val len = host.trim().length.coerceIn(8, 18)
             return "*".repeat(len)
         }
+
+        internal fun maskPort(port: Int): String = "****"
 
         internal fun maskPayload(payload: String): String {
             val len = payload.trim().length.coerceIn(24, 96)

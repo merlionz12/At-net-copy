@@ -456,6 +456,7 @@ object OpenVpnConfigNormalizer {
         server: ServerProfile,
         tweak: TweakProfile,
         localRelayPort: Int? = null,
+        forceTargetHost: Boolean = false,
     ): String {
         val isSslDirect = tweak.setupMode == SetupMode.SSL_SNI
         val isSsl = isSslDirect || tweak.setupMode == SetupMode.SSL_PAYLOAD
@@ -548,6 +549,7 @@ object OpenVpnConfigNormalizer {
             var currentBlockTag: String? = null
             var skipBlockTag: String? = null
             var emittedLoopbackRemote = false
+            var replacedPrimaryRemoteHost = false
             for (line in normalizedRaw.lines()) {
                 val trimmed = line.trim()
                 if (trimmed.isEmpty()) continue
@@ -659,8 +661,11 @@ object OpenVpnConfigNormalizer {
                     val parts = trimmed.split(Regex("\\s+")).toMutableList()
                     if (parts.size >= 2) {
                         val h = parts[1].lowercase()
-                        if (h in PLACEHOLDER_HOSTS && resolvedTargetHost.isNotBlank()) {
+                        if ((h in PLACEHOLDER_HOSTS || (forceTargetHost && !replacedPrimaryRemoteHost)) &&
+                            resolvedTargetHost.isNotBlank()
+                        ) {
                             parts[1] = resolvedTargetHost
+                            replacedPrimaryRemoteHost = true
                         }
                         if (isSslDirect && usesHttpProxyRelay && server.sslPort > 0) {
                             if (parts.size >= 3) parts[2] = server.sslPort.toString() else parts.add(server.sslPort.toString())

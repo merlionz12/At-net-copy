@@ -384,7 +384,7 @@ class ExampleUnitTest {
             ),
         )
         assertEquals(
-            "Connecting to [****************]:443 via TCPv4",
+            "Connecting to [****************]:**** via TCPv4",
             OpenVpnManagementEngine.formatOpenVpnProtocolMessage(
                 "Attempting to establish TCP connection with [AF_INET]127.0.0.1:8989 [nonblock]",
                 targetPort = 443,
@@ -879,5 +879,98 @@ class ExampleUnitTest {
                 "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10\r\n".toByteArray(Charsets.ISO_8859_1),
             ),
         )
+        assertEquals("****", com.example.vpn.OpenVpnTransportRelay.maskPort(443))
+        assertEquals("****", SshTunnelEngine.maskPort(8080))
+    }
+
+    @Test
+    fun multiHostServerProfile_parsesCandidatesAndOverridesOpenVpnRemote() {
+        val multi = ServerProfile(
+            id = "srv_multi",
+            name = "Failover Node",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            host = "server1.example.com:1194~server2.example.com:8443",
+            port = 443,
+            tcpPort = 443,
+            ovpnRawContent = """
+                client
+                dev tun
+                proto tcp
+                remote original.example.org 443
+                auth-user-pass
+            """.trimIndent(),
+        )
+        assertTrue(multi.hasMultipleHosts())
+        val parsed = multi.parseHostCandidates()
+        assertEquals(2, parsed.size)
+        assertEquals("server1.example.com" to 1194, parsed[0])
+        assertEquals("server2.example.com" to 8443, parsed[1])
+
+        val first = multi.withSelectedHostCandidate(0)
+        val second = multi.withSelectedHostCandidate(1)
+        assertEquals("server1.example.com", first.host)
+        assertEquals(1194, first.tcpPort)
+        assertEquals("server2.example.com", second.host)
+        assertEquals(8443, second.tcpPort)
+
+        val directTweak = TweakProfile(
+            id = "twk_ovpn_direct",
+            name = "Direct",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.DIRECT,
+        )
+        val cfg1 = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(first, directTweak, forceTargetHost = true)
+        val cfg2 = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(second, directTweak, forceTargetHost = true)
+        assertTrue(cfg1.contains("remote server1.example.com 443"))
+        assertTrue(cfg2.contains("remote server2.example.com 443"))
+        assertFalse(cfg1.contains("original.example.org"))
+        assertFalse(cfg2.contains("original.example.org"))
+    }
+
+    @Test
+    fun vpnRuntimeState_masksServerIpProxyPortCredsSniAndPayloadWithoutCorruptingProtocols() {
+        com.example.vpn.VpnRuntimeState.clearLogs()
+        com.example.vpn.VpnRuntimeState.setSensitiveTerms(
+            terms = listOf(
+                "server1.secret.net~203.0.113.55",
+                "proxy.secret.net:8080",
+                "sni.hidden.com",
+                "GET /secret-path HTTP/1.1[crlf]Host: [host][crlf][crlf]",
+            ),
+            ports = listOf(8080, 443, 80),
+            credentials = listOf("myuser99", "SuperPass!42"),
+        )
+        com.example.vpn.VpnRuntimeState.addSensitiveTerms(listOf("198.51.100.77"))
+        try {
+            com.example.vpn.VpnRuntimeState.log(
+                com.example.vpn.LogLevel.PROTOCOL,
+                "Connecting server1.secret.net:443 (203.0.113.55) / 198.51.100.77 via Proxy Port 8080 proxy.secret.net:8080 | SNI sni.hidden.com | User myuser99 Pass SuperPass!42 | Payload GET /secret-path HTTP/1.1",
+            )
+            com.example.vpn.VpnRuntimeState.log(
+                com.example.vpn.LogLevel.PROTOCOL,
+                "Enabled Protocols: TLSv1.2 | HTTP/1.1 200 OK | 127.0.0.1:8080",
+            )
+            val logs = com.example.vpn.VpnRuntimeState.logs.value
+            val masked = logs[0].message
+            assertFalse(masked.contains("server1.secret.net"))
+            assertFalse(masked.contains("203.0.113.55"))
+            assertFalse(masked.contains("198.51.100.77"))
+            assertFalse(masked.contains("proxy.secret.net"))
+            assertFalse(masked.contains("8080"))
+            assertFalse(masked.contains(":443"))
+            assertFalse(masked.contains("sni.hidden.com"))
+            assertFalse(masked.contains("myuser99"))
+            assertFalse(masked.contains("SuperPass!42"))
+            assertFalse(masked.contains("/secret-path"))
+
+            val protocolMsg = logs[1].message
+            assertTrue(protocolMsg.contains("TLSv1.2"))
+            assertTrue(protocolMsg.contains("HTTP/1.1 200 OK"))
+            assertTrue(protocolMsg.contains("127.0.0.1:8080"))
+        } finally {
+            com.example.vpn.VpnRuntimeState.clearSensitiveTerms()
+        }
     }
 }
