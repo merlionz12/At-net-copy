@@ -152,7 +152,19 @@ object VpnRuntimeState {
                 token.length >= 3 &&
                     !token.startsWith("[") &&
                     token != "127.0.0.1" &&
-                    token.lowercase() !in setOf("http/1.0", "http/1.1", "http/2", "get /", "post /")
+                    token.lowercase() !in setOf(
+                        "http/1.0",
+                        "http/1.1",
+                        "http/2",
+                        "get /",
+                        "post /",
+                        "connection:",
+                        "connection: keep-alive",
+                        "connection: upgrade",
+                        "upgrade: websocket",
+                        "host:",
+                        "keep-alive",
+                    )
             }
             .distinct()
             .sortedByDescending { it.length }

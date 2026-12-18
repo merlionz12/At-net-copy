@@ -116,12 +116,16 @@ data class ServerProfile(
     val dohUrl: String = "",
     val nameserverDomain: String = "",
     val publicKey: String = "",
-    // Hysteria 2
+    // Hysteria 2 / UDP Hysteria
     val portHoppingRange: String = "",
+    val hopIntervalSeconds: Int = 30,
     val obfsPassword: String = "",
     val upMbps: Int = 50,
     val downMbps: Int = 100,
     val allowInsecure: Boolean = true,
+    val fastOpen: Boolean = false,
+    val disableMtuDiscovery: Boolean = false,
+    val udpConfigJson: String = "",
     // V2Ray / Xray
     val v2rayRawUri: String = "",
     val v2rayFullJson: String = "",
@@ -184,6 +188,7 @@ data class TweakProfile(
     val supportedProtocols: List<ProtocolType>,
     val isCustom: Boolean = false,
     val setupMode: SetupMode = SetupMode.DIRECT,
+    val autoReplaceHeader: Boolean = true,
     val customPayload: String = "",
     val remoteProxyHost: String = "",
     val remoteProxyPort: Int = 80,

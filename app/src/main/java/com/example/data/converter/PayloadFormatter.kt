@@ -80,15 +80,16 @@ object PayloadFormatter {
         requestLine: String = "",
         fullRequest: String = "",
     ): List<PayloadSegment> {
+        val cleanServerHost = server.parseHostCandidates().firstOrNull()?.first?.ifBlank { server.host } ?: server.host
         val effectivePort = if (server.tcpPort > 0) server.tcpPort else server.port.takeIf { it > 0 } ?: 443
-        val defaultRawLine = "CONNECT ${server.host}:$effectivePort HTTP/1.1"
+        val defaultRawLine = "CONNECT $cleanServerHost:$effectivePort HTTP/1.1"
         val effectiveRawLine = requestLine.trim().ifBlank { defaultRawLine }
         val effectiveFullRaw = fullRequest.ifBlank { "$effectiveRawLine\r\n\r\n" }
         val parsedMethod = effectiveRawLine.split(Regex("\\s+")).firstOrNull().orEmpty().ifBlank { "CONNECT" }
         val parsedProtocol = effectiveRawLine.split(Regex("\\s+")).getOrNull(2).orEmpty().ifBlank { "HTTP/1.1" }
 
         val rawTemplate = template.ifBlank {
-            "CONNECT [host_port] HTTP/1.1[crlf]Host: ${tweak.sniHost.ifBlank { server.host }}[crlf]Connection: Keep-Alive[crlf][crlf]"
+            "CONNECT [host_port] HTTP/1.1[crlf]Host: ${tweak.sniHost.ifBlank { cleanServerHost }}[crlf]Connection: Keep-Alive[crlf][crlf]"
         }
 
         val step = rotateCounter.getAndIncrement()
@@ -113,25 +114,25 @@ object PayloadFormatter {
         }
 
         val rawProxyHost = if (tweak.useDefaultProxy || tweak.remoteProxyHost.isBlank()) {
-            server.host
+            cleanServerHost
         } else {
-            tweak.remoteProxyHost.trim().substringBefore(':').replace("[host]", server.host)
+            tweak.remoteProxyHost.trim().substringBefore(':').replace("[host]", cleanServerHost)
         }
-        val sniHost = resolveSniRotation(tweak.sniHost, server.host)
-        val wsHost = tweak.wsHost.trim().replace("[host]", server.host).ifBlank { sniHost }
+        val sniHost = resolveSniRotation(tweak.sniHost, cleanServerHost)
+        val wsHost = tweak.wsHost.trim().replace("[host]", cleanServerHost).ifBlank { sniHost }
 
         var expanded = selected
             .replace("[sni]", sniHost)
             .replace("[ws_host]", wsHost)
             .replace("[ws_path]", tweak.wsPath.ifBlank { "/" })
             .replace("[proxy]", "$rawProxyHost:${tweak.remoteProxyPort}")
-            .replace("[rlb]", server.host)
+            .replace("[rlb]", cleanServerHost)
             .replace("[real_raw]", effectiveFullRaw)
             .replace("[raw]", if (requestLine.isNotBlank()) effectiveRawLine else "$effectiveRawLine\r\n\r\n")
             .replace("[netdata]", "$effectiveRawLine\r\n\r\n")
             .replace("[method]", parsedMethod)
-            .replace("[host_port]", "${server.host}:$effectivePort")
-            .replace("[host]", server.host)
+            .replace("[host_port]", "$cleanServerHost:$effectivePort")
+            .replace("[host]", cleanServerHost)
             .replace("[port]", effectivePort.toString())
             .replace("[protocol]", parsedProtocol)
             .replace("[ua]", DEFAULT_USER_AGENT)

@@ -197,6 +197,7 @@ class ConfigRepository(private val context: Context) {
                 prefsFile,
                 File(context.filesDir, "active_xray.json"),
                 File(context.filesDir, "active_hysteria2.json"),
+                File(context.filesDir, "udpconfig.json"),
                 File(context.filesDir, "active_profile.ovpn"),
                 File(context.filesDir, "hev_tproxy.yml"),
             ).forEach { runCatching { if (it.exists()) it.delete() } }
@@ -247,10 +248,14 @@ class ConfigRepository(private val context: Context) {
             .put("nameserverDomain", s.nameserverDomain)
             .put("publicKey", s.publicKey)
             .put("portHoppingRange", s.portHoppingRange)
+            .put("hopIntervalSeconds", s.hopIntervalSeconds)
             .put("obfsPassword", s.obfsPassword)
             .put("upMbps", s.upMbps)
             .put("downMbps", s.downMbps)
             .put("allowInsecure", s.allowInsecure)
+            .put("fastOpen", s.fastOpen)
+            .put("disableMtuDiscovery", s.disableMtuDiscovery)
+            .put("udpConfigJson", s.udpConfigJson)
             .put("v2rayRawUri", s.v2rayRawUri)
             .put("v2rayFullJson", s.v2rayFullJson)
 
@@ -284,10 +289,14 @@ class ConfigRepository(private val context: Context) {
                 nameserverDomain = o.optString("nameserverDomain"),
                 publicKey = o.optString("publicKey"),
                 portHoppingRange = o.optString("portHoppingRange"),
+                hopIntervalSeconds = o.optInt("hopIntervalSeconds", 30).coerceIn(5, 3600),
                 obfsPassword = o.optString("obfsPassword"),
                 upMbps = o.optInt("upMbps", 50),
                 downMbps = o.optInt("downMbps", 100),
                 allowInsecure = o.optBoolean("allowInsecure", true),
+                fastOpen = o.optBoolean("fastOpen", false),
+                disableMtuDiscovery = o.optBoolean("disableMtuDiscovery", false),
+                udpConfigJson = o.optString("udpConfigJson"),
                 v2rayRawUri = o.optString("v2rayRawUri"),
                 v2rayFullJson = o.optString("v2rayFullJson"),
             )
@@ -311,6 +320,7 @@ class ConfigRepository(private val context: Context) {
             )
             .put("isCustom", t.isCustom)
             .put("setupMode", t.setupMode.name)
+            .put("autoReplaceHeader", t.autoReplaceHeader)
             .put("customPayload", t.customPayload)
             .put("remoteProxyHost", t.remoteProxyHost)
             .put("remoteProxyPort", t.remoteProxyPort)
@@ -358,6 +368,7 @@ class ConfigRepository(private val context: Context) {
                 supportedProtocols = protos,
                 isCustom = o.optBoolean("isCustom", false),
                 setupMode = mode,
+                autoReplaceHeader = o.optBoolean("autoReplaceHeader", true),
                 customPayload = o.optString("customPayload"),
                 remoteProxyHost = o.optString("remoteProxyHost"),
                 remoteProxyPort = o.optInt("remoteProxyPort", 80),

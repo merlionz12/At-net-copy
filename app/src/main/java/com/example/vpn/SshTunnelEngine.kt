@@ -347,8 +347,10 @@ class SshTunnelEngine(
                 if (tweak.customPayload.isNotBlank()) {
                     onLog(LogLevel.PROTOCOL, "Payload: ${maskPayload(tweak.customPayload)}", LogStyle.DEFAULT)
                 }
+                if (tweak.autoReplaceHeader) {
+                    onLog(LogLevel.PROTOCOL, "Auto Replace Enabled", LogStyle.DEFAULT)
+                }
                 onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
-                onLog(LogLevel.PROTOCOL, "Auto Replace Enabled", LogStyle.DEFAULT)
 
                 val segments = PayloadFormatter.formatPayloadActions(
                     template = tweak.customPayload,
@@ -368,14 +370,28 @@ class SshTunnelEngine(
                     }
                 }
 
-                val response = readUpstreamHttpOrSshBanner(activeUpstream.getInputStream())
-                if (response.isHttpHeader) {
-                    val statusLine = response.headerText.lineSequence().firstOrNull().orEmpty().trim()
-                    if (statusLine.isNotBlank()) {
-                        onLog(LogLevel.PROTOCOL, "<b>${formatSshStatusLine(statusLine)}</b>", LogStyle.BOLD)
+                val handshake = OpenVpnTransportRelay.processUpstreamHttpHandshake(
+                    socket = activeUpstream,
+                    input = activeUpstream.getInputStream(),
+                    splitSegmentsSent = segments.size,
+                    autoReplaceHeader = tweak.autoReplaceHeader,
+                    stopOnSshBanner = true,
+                )
+                if (handshake.sawHttpResponse) {
+                    handshake.statusLines.forEach { line ->
+                        onLog(LogLevel.PROTOCOL, "<b>${formatSshStatusLine(line)}</b>", LogStyle.BOLD)
                     }
-                    val statusCode = OpenVpnTransportRelay.parseHttpStatusCode(statusLine)
-                    if (statusCode != 200) {
+                    if (!handshake.accepted) {
+                        onLog(
+                            LogLevel.ERROR,
+                            "Proxy rejected handshake (${handshake.statusLines.lastOrNull().orEmpty()}) — enable Auto Replace Header if proxy returns non-200",
+                            LogStyle.ERROR,
+                        )
+                        clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                        clientOut.flush()
+                        return
+                    }
+                    if (handshake.autoReplaced) {
                         onLog(LogLevel.PROTOCOL, "Proxy: Auto Replace Header", LogStyle.DEFAULT)
                     } else {
                         onLog(
@@ -389,8 +405,8 @@ class SshTunnelEngine(
                     onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
                 }
                 send200Established(clientOut)
-                if (response.trailingBytes.isNotEmpty()) {
-                    clientOut.write(response.trailingBytes)
+                if (handshake.trailingBytes.isNotEmpty()) {
+                    clientOut.write(handshake.trailingBytes)
                     clientOut.flush()
                 }
             } else {
@@ -674,82 +690,19 @@ class SshTunnelEngine(
     private data class HttpHeaderRead(
         val headerText: String,
         val trailingBytes: ByteArray,
-        val isHttpHeader: Boolean = true,
     )
 
     private fun readHttpHeaderBlock(input: InputStream, maxBytes: Int): HttpHeaderRead {
-        val collected = ByteArrayOutputStream()
-        var headerEndIndex = -1
-        while (collected.size() < maxBytes) {
-            val b = input.read()
-            if (b < 0) break
-            collected.write(b)
-            val arr = collected.toByteArray()
-            val len = arr.size
-            if (len >= 4 &&
-                arr[len - 4] == '\r'.code.toByte() &&
-                arr[len - 3] == '\n'.code.toByte() &&
-                arr[len - 2] == '\r'.code.toByte() &&
-                arr[len - 1] == '\n'.code.toByte()
-            ) {
-                headerEndIndex = len
-                break
-            }
-        }
-        val all = collected.toByteArray()
-        return if (headerEndIndex > 0) {
-            HttpHeaderRead(
-                headerText = String(all, 0, headerEndIndex, Charsets.ISO_8859_1),
-                trailingBytes = all.copyOfRange(headerEndIndex, all.size),
-            )
-        } else {
-            HttpHeaderRead(
-                headerText = String(all, Charsets.ISO_8859_1),
-                trailingBytes = ByteArray(0),
-            )
-        }
-    }
-
-    private fun readUpstreamHttpOrSshBanner(input: InputStream): HttpHeaderRead {
-        val collected = ByteArrayOutputStream()
-        var headerEndIndex = -1
-        while (collected.size() < 16 * 1024) {
-            val b = input.read()
-            if (b < 0) break
-            collected.write(b)
-            val arr = collected.toByteArray()
-            val len = arr.size
-            if (len == 4 && String(arr, Charsets.ISO_8859_1) == "SSH-") {
-                return HttpHeaderRead(
-                    headerText = "",
-                    trailingBytes = arr,
-                    isHttpHeader = false,
-                )
-            }
-            if (len >= 4 &&
-                arr[len - 4] == '\r'.code.toByte() &&
-                arr[len - 3] == '\n'.code.toByte() &&
-                arr[len - 2] == '\r'.code.toByte() &&
-                arr[len - 1] == '\n'.code.toByte()
-            ) {
-                headerEndIndex = len
-                break
-            }
-        }
-        val all = collected.toByteArray()
-        return if (headerEndIndex > 0) {
-            HttpHeaderRead(
-                headerText = String(all, 0, headerEndIndex, Charsets.ISO_8859_1),
-                trailingBytes = all.copyOfRange(headerEndIndex, all.size),
-                isHttpHeader = true,
-            )
-        } else {
-            HttpHeaderRead(
-                headerText = String(all, Charsets.ISO_8859_1),
-                trailingBytes = ByteArray(0),
-                isHttpHeader = true,
-            )
-        }
+        val parsed = OpenVpnTransportRelay.readHttpHeaderBlock(
+            input = input,
+            maxBytes = maxBytes,
+            requireHttpPrefix = true,
+            stopOnSshBanner = false,
+        )
+        return HttpHeaderRead(
+            headerText = parsed.headerText,
+            trailingBytes = parsed.trailingBytes,
+        )
     }
 
     companion object {

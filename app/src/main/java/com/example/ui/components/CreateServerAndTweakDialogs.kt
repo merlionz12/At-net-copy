@@ -86,6 +86,8 @@ import com.example.ui.theme.DarkInkSecondary
 import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
+import com.example.vpn.UdpHysteriaEngine
+import org.json.JSONObject
 import java.util.UUID
 
 internal val DarkDialogSurface = Color(0xFF141B16)
@@ -273,9 +275,61 @@ fun CustomServerEditorDialog(
     var userPassCombined by remember { mutableStateOf("") }
     var hysteriaPortText by remember { mutableStateOf("443") }
     var portHopping by remember { mutableStateOf("20000-50000") }
+    var hopIntervalText by remember { mutableStateOf("30") }
     var upMbps by remember { mutableStateOf("50") }
     var downMbps by remember { mutableStateOf("100") }
     var allowInsecure by remember { mutableStateOf(true) }
+    var fastOpen by remember { mutableStateOf(false) }
+    var udpConfigJson by remember { mutableStateOf("") }
+    var udpJsonError by remember { mutableStateOf<String?>(null) }
+
+    fun applyImportedUdpJson(rawJson: String) {
+        udpConfigJson = rawJson
+        val trimmed = rawJson.trim()
+        if (trimmed.isBlank()) {
+            udpJsonError = null
+            return
+        }
+        runCatching {
+            val jo = JSONObject(trimmed)
+            val srvField = jo.optString("server").trim()
+            if (srvField.isNotBlank()) {
+                val (parsedH, parsedP) = UdpHysteriaEngine.parseEndpointParts(srvField, 443)
+                if (host.isBlank() && parsedH.isNotBlank()) host = parsedH
+                if (parsedP.contains("-")) {
+                    portHopping = parsedP
+                } else if (parsedP.toIntOrNull() != null) {
+                    hysteriaPortText = parsedP
+                }
+            }
+            val auth = jo.optString("auth").ifBlank { jo.optString("auth_str") }.trim()
+            if (userPassCombined.isBlank() && auth.isNotBlank()) userPassCombined = auth
+            val obfsAny: Any? = jo.opt("obfs")
+            val obfsStr = if (obfsAny is String) {
+                obfsAny.trim()
+            } else if (obfsAny is JSONObject) {
+                obfsAny.optJSONObject("salamander")?.optString("password")?.trim().orEmpty()
+            } else {
+                ""
+            }
+            if (obfsPass.isBlank() && obfsStr.isNotBlank()) obfsPass = obfsStr
+            if (jo.has("up_mbps")) upMbps = jo.optInt("up_mbps", 50).toString()
+            if (jo.has("down_mbps")) downMbps = jo.optInt("down_mbps", 100).toString()
+            jo.optJSONObject("bandwidth")?.let { bw ->
+                bw.optString("up").filter { it.isDigit() }.takeIf { it.isNotBlank() }?.let { upMbps = it }
+                bw.optString("down").filter { it.isDigit() }.takeIf { it.isNotBlank() }?.let { downMbps = it }
+            }
+            if (jo.has("insecure")) allowInsecure = jo.optBoolean("insecure", true)
+            jo.optJSONObject("tls")?.let { tls ->
+                if (tls.has("insecure")) allowInsecure = tls.optBoolean("insecure", true)
+            }
+            if (jo.has("fast_open")) fastOpen = jo.optBoolean("fast_open", false)
+            if (jo.has("fastOpen")) fastOpen = jo.optBoolean("fastOpen", false)
+            udpJsonError = null
+        }.onFailure { err ->
+            udpJsonError = "Invalid JSON: ${err.message ?: "check format"}"
+        }
+    }
 
     // V2Ray / Xray
     var v2rayUri by remember { mutableStateOf("") }
@@ -655,6 +709,14 @@ fun CustomServerEditorDialog(
                                         singleLine = true,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    OutlinedTextField(
+                                        value = hopIntervalText,
+                                        onValueChange = { hopIntervalText = it },
+                                        label = { Text("Hop (s)") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(0.9f),
+                                    )
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -665,6 +727,45 @@ fun CustomServerEditorDialog(
                                 ) {
                                     Text("Allow Insecure TLS", color = MaterialTheme.colorScheme.onSurface)
                                     Switch(checked = allowInsecure, onCheckedChange = { allowInsecure = it })
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize(),
+                                ) {
+                                    Text("Fast Open", color = MaterialTheme.colorScheme.onSurface)
+                                    Switch(checked = fastOpen, onCheckedChange = { fastOpen = it })
+                                }
+                                OutlinedTextField(
+                                    value = udpConfigJson,
+                                    onValueChange = { applyImportedUdpJson(it) },
+                                    label = { Text("UDP Config JSON (udpconfig.json • Optional)") },
+                                    placeholder = { Text("Paste raw Hysteria JSON or leave blank to auto-build") },
+                                    trailingIcon = {
+                                        IconButton(onClick = {
+                                            val pasted = clipboard.getText()?.text.orEmpty()
+                                            if (pasted.isNotBlank()) applyImportedUdpJson(pasted)
+                                        }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ContentPaste,
+                                                contentDescription = "Paste UDP Config JSON",
+                                            )
+                                        }
+                                    },
+                                    minLines = 2,
+                                    maxLines = 4,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("udp_hysteria_json_input"),
+                                )
+                                if (udpJsonError != null) {
+                                    Text(
+                                        text = udpJsonError!!,
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
                                 }
                             }
 
@@ -827,10 +928,13 @@ fun CustomServerEditorDialog(
                                         nameserverDomain = nameserverDomain.trim(),
                                         publicKey = dnsttPubKey.trim(),
                                         portHoppingRange = portHopping.trim(),
+                                        hopIntervalSeconds = (hopIntervalText.toIntOrNull() ?: 30).coerceIn(5, 3600),
                                         obfsPassword = obfsPass,
                                         upMbps = upMbps.toIntOrNull() ?: 50,
                                         downMbps = downMbps.toIntOrNull() ?: 100,
                                         allowInsecure = allowInsecure,
+                                        fastOpen = fastOpen,
+                                        udpConfigJson = if (selectedProtocol == ProtocolType.HYSTERIA2) udpConfigJson.trim() else "",
                                         v2rayRawUri = v2rayUri.trim(),
                                         v2rayFullJson = finalJson,
                                     ),
@@ -867,6 +971,7 @@ fun CustomTweakEditorDialog(
     var useDefaultProxy by remember { mutableStateOf(false) }
     var customProxy by remember { mutableStateOf("") }
     var payload by remember { mutableStateOf(DEFAULT_HTTP_WS_PAYLOAD) }
+    var autoReplaceHeader by remember { mutableStateOf(true) }
     var sniHost by remember { mutableStateOf("") }
     var tlsVersion by remember { mutableStateOf(TlsVersionOption.TLS_V1_2) }
 
@@ -1063,6 +1168,10 @@ fun CustomTweakEditorDialog(
                                     payload = payload,
                                     onPayloadChange = { payload = it },
                                 )
+                                AutoReplaceHeaderRow(
+                                    enabled = autoReplaceHeader,
+                                    onToggle = { autoReplaceHeader = it },
+                                )
                             }
 
                             TunnelType.SSL_DIRECT -> {
@@ -1098,6 +1207,10 @@ fun CustomTweakEditorDialog(
                                     payload = payload,
                                     onPayloadChange = { payload = it },
                                 )
+                                AutoReplaceHeaderRow(
+                                    enabled = autoReplaceHeader,
+                                    onToggle = { autoReplaceHeader = it },
+                                )
                                 OutlinedTextField(
                                     value = sniHost,
                                     onValueChange = { sniHost = it },
@@ -1129,6 +1242,10 @@ fun CustomTweakEditorDialog(
                                     payload = payload,
                                     onPayloadChange = { payload = it },
                                 )
+                                AutoReplaceHeaderRow(
+                                    enabled = autoReplaceHeader,
+                                    onToggle = { autoReplaceHeader = it },
+                                )
                                 OutlinedTextField(
                                     value = sniHost,
                                     onValueChange = { sniHost = it },
@@ -1139,7 +1256,26 @@ fun CustomTweakEditorDialog(
                             }
 
                             TunnelType.UDP_HYSTERIA -> {
-                                // Configured via UDP Hysteria Server profile
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xFF101913),
+                                    border = BorderStroke(1.dp, DarkDialogBorder),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = "Uses your selected UDP Hysteria server (udpconfig.json, OBFS, Auth & Port Hopping). Optionally override TLS SNI below.",
+                                        fontSize = 11.sp,
+                                        color = DarkInkSecondary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = sniHost,
+                                    onValueChange = { sniHost = it },
+                                    label = { Text("SNI Override (Optional)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             }
 
                             TunnelType.V2RAY -> {
@@ -1367,6 +1503,7 @@ fun CustomTweakEditorDialog(
                                         supportedProtocols = resolvedProtocols,
                                         isCustom = true,
                                         setupMode = resolvedSetupMode,
+                                        autoReplaceHeader = !hasPayload || autoReplaceHeader,
                                         customPayload = if (hasPayload) payload else "",
                                         remoteProxyHost = if (hasProxy && !useDefaultProxy) customProxy.trim() else "",
                                         remoteProxyPort = if (hasProxy) (proxyPort.toIntOrNull() ?: 80) else 0,
@@ -1446,6 +1583,34 @@ private fun ProxyPortRow(
 }
 
 @Composable
+private fun AutoReplaceHeaderRow(
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .clickable { onToggle(!enabled) }
+            .testTag("auto_replace_header_checkbox"),
+    ) {
+        Checkbox(
+            checked = enabled,
+            onCheckedChange = onToggle,
+        )
+        Column {
+            Text("Auto Replace Header", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "Auto-convert non-200 HTTP proxy responses (e.g. 101/301/400) to 200 OK",
+                fontSize = 11.sp,
+                color = DarkInkSecondary,
+            )
+        }
+    }
+}
+
+@Composable
 private fun PayloadBoxWithTokens(
     payload: String,
     onPayloadChange: (String) -> Unit,
@@ -1463,7 +1628,7 @@ private fun PayloadBoxWithTokens(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        listOf("[host]", "[port]", "[sni]", "[ua]", "[crlf]", "[split]").forEach { token ->
+        listOf("[host]", "[rlb]", "[port]", "[sni]", "[ua]", "[crlf]", "[lf]", "[split]").forEach { token ->
             OutlinedButton(
                 onClick = { onPayloadChange(payload + token) },
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),

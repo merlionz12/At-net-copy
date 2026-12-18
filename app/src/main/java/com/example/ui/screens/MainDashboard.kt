@@ -478,8 +478,8 @@ fun AtNetVpnDashboard(
                         }
                     }
 
-                    // World Map + 3D Telemetry Graph + Emblem + Build 1.4 Pill
-                    val shouldHideLogo = hideLogoOnConnect ||
+                    // World Map + 3D Telemetry Graph (active on connect) + Emblem + Build 1.4 Pill
+                    val isGraphActive = hideLogoOnConnect ||
                         telemetry.status == ConnectionStatus.CONNECTING ||
                         telemetry.status == ConnectionStatus.CONNECTED ||
                         telemetry.status == ConnectionStatus.DISCONNECTING
@@ -494,15 +494,21 @@ fun AtNetVpnDashboard(
                             dotColor = Color(0xFFE0E8E2).copy(alpha = 0.45f),
                         )
 
-                        Traffic3DGraphBackdrop(
-                            downSamples = downHistory,
-                            upSamples = upHistory,
-                            isConnected = telemetry.status == ConnectionStatus.CONNECTED,
-                            isConnecting = telemetry.status == ConnectionStatus.CONNECTING,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .testTag("hero_3d_graph"),
-                        )
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = isGraphActive,
+                            enter = fadeIn(tween(240)),
+                            exit = fadeOut(tween(180)),
+                        ) {
+                            Traffic3DGraphBackdrop(
+                                downSamples = downHistory,
+                                upSamples = upHistory,
+                                isConnected = telemetry.status == ConnectionStatus.CONNECTED,
+                                isConnecting = telemetry.status == ConnectionStatus.CONNECTING,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("hero_3d_graph"),
+                            )
+                        }
 
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -520,7 +526,7 @@ fun AtNetVpnDashboard(
                             )
                         }
 
-                        if (shouldHideLogo) {
+                        if (isGraphActive) {
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
@@ -541,7 +547,7 @@ fun AtNetVpnDashboard(
                         }
 
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = !shouldHideLogo,
+                            visible = !isGraphActive,
                             enter = fadeIn(tween(240)) + scaleIn(initialScale = 0.88f, animationSpec = tween(240)),
                             exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.86f, animationSpec = tween(180)),
                         ) {

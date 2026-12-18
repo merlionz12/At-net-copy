@@ -25,3 +25,14 @@ val DarkCard = Color(0xFF14211A)
 val DarkSoftContainer = Color(0xFF1A3323)
 val DarkInkPrimary = Color(0xFFEDF7F0)
 val DarkInkSecondary = Color(0xFF9EB5A6)
+
+val SplashBackgroundTop = Color(0xFF07110B)
+val SplashBackgroundBottom = Color(0xFF0D1E15)
+val SplashGlowColors = listOf(
+    Color(0xFF00FF6A), // Neon Emerald
+    Color(0xFF00E5FF), // Electric Cyan
+    Color(0xFFB366FF), // Cyber Violet
+    Color(0xFFFF3D9A), // Neon Magenta
+    Color(0xFFFFD600), // Solar Gold
+)
+

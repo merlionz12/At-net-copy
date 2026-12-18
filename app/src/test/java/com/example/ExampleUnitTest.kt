@@ -973,4 +973,153 @@ class ExampleUnitTest {
             com.example.vpn.VpnRuntimeState.clearSensitiveTerms()
         }
     }
+
+    @Test
+    fun splitCdnAclPayload_andAutoReplaceHeader_processChainedResponsesCleanly() {
+        val server = ServerProfile(
+            id = "srv_cdn_split",
+            name = "WS Failover",
+            countryCode = "SG",
+            protocol = ProtocolType.SSH,
+            host = "sg1.vps.example.com:443~sg2.vps.example.com:443",
+            port = 443,
+            tcpPort = 443,
+        )
+        val payload = "GET /cdn-cgi HTTP/1.1 [lf]Host: video.pscp.tv[lf][lf][split]ACL / HTTP/1.1 [lf]Host: [rlb][crlf]Connection:[lf]Upgrade: Websocket[lf][lf]"
+        val tweak = TweakProfile(
+            id = "twk_cdn_split",
+            name = "CDN Split WS",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.SSH, ProtocolType.OPENVPN),
+            setupMode = SetupMode.HTTP_PAYLOAD,
+            autoReplaceHeader = true,
+            customPayload = payload,
+        )
+
+        val segments = PayloadFormatter.formatPayloadActions(payload, server, tweak)
+        assertEquals(2, segments.size)
+        assertEquals("GET /cdn-cgi HTTP/1.1 \nHost: video.pscp.tv\n\n", String(segments[0].bytes, Charsets.ISO_8859_1))
+        assertEquals(
+            "ACL / HTTP/1.1 \nHost: sg1.vps.example.com\r\nConnection:\nUpgrade: Websocket\n\n",
+            String(segments[1].bytes, Charsets.ISO_8859_1),
+        )
+        assertTrue(com.example.vpn.OpenVpnTransportRelay.payloadStartsLikeHttpRequest(payload))
+
+        // Upstream sends 301 with Content-Length body for GET /cdn-cgi, then 101 Switching Protocols for ACL /, then SSH banner
+        val body1 = "<html>301</html>" // 16 bytes
+        val wireBytes = (
+            "HTTP/1.1 301 Moved Permanently\r\nContent-Length: ${body1.length}\r\n\r\n" +
+                body1 +
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" +
+                "SSH-2.0-OpenSSH_9.2p1\r\n"
+            ).toByteArray(Charsets.ISO_8859_1)
+
+        val res = com.example.vpn.OpenVpnTransportRelay.processUpstreamHttpHandshake(
+            socket = null,
+            input = java.io.ByteArrayInputStream(wireBytes),
+            splitSegmentsSent = segments.size,
+            autoReplaceHeader = true,
+            stopOnSshBanner = true,
+        )
+        assertTrue(res.sawHttpResponse)
+        assertTrue(res.accepted)
+        assertTrue(res.autoReplaced)
+        assertEquals(2, res.statusLines.size)
+        assertEquals("HTTP/1.1 301 Moved Permanently", res.statusLines[0])
+        assertEquals("HTTP/1.1 101 Switching Protocols", res.statusLines[1])
+        assertEquals("SSH-2.0-OpenSSH_9.2p1\r\n", String(res.trailingBytes, Charsets.ISO_8859_1))
+
+        // When autoReplaceHeader is false, a standalone 400 Bad Request is rejected; when true, it is auto-replaced
+        val errWire = "HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\n\r\n0123456789".toByteArray(Charsets.ISO_8859_1)
+        val strictRes = com.example.vpn.OpenVpnTransportRelay.processUpstreamHttpHandshake(
+            socket = null,
+            input = java.io.ByteArrayInputStream(errWire),
+            splitSegmentsSent = 1,
+            autoReplaceHeader = false,
+        )
+        assertFalse(strictRes.accepted)
+        assertFalse(strictRes.autoReplaced)
+
+        val replacedRes = com.example.vpn.OpenVpnTransportRelay.processUpstreamHttpHandshake(
+            socket = null,
+            input = java.io.ByteArrayInputStream(errWire),
+            splitSegmentsSent = 1,
+            autoReplaceHeader = true,
+        )
+        assertTrue(replacedRes.accepted)
+        assertTrue(replacedRes.autoReplaced)
+        assertEquals(0, replacedRes.trailingBytes.size)
+    }
+
+    @Test
+    fun udpHysteriaEngine_parsesEndpointsAndResolvesIpv4Addresses() {
+        assertEquals(
+            "hy2.example.com" to "20000-50000",
+            com.example.vpn.UdpHysteriaEngine.parseEndpointParts("hy2.example.com:20000-50000", 443),
+        )
+        assertEquals(
+            "2001:db8::1" to "443",
+            com.example.vpn.UdpHysteriaEngine.parseEndpointParts("[2001:db8::1]:443", 8443),
+        )
+        assertEquals(
+            "203.0.113.44",
+            com.example.vpn.UdpHysteriaEngine.resolveServerIpv4("203.0.113.44"),
+        )
+        val ipv6 = java.net.InetAddress.getByName("2001:db8::1")
+        val ipv4 = java.net.InetAddress.getByName("198.51.100.77")
+        val picked = com.example.vpn.UdpHysteriaEngine.resolveFirstIpv4Address(arrayOf(ipv6, ipv4))
+        assertEquals("198.51.100.77", picked?.hostAddress)
+
+        val tempDir = createTempDirectory("udpconfig_test").toFile()
+        try {
+            val first = com.example.vpn.UdpHysteriaEngine.writeUdpConfigFile(tempDir, "{\"a\":1}")
+            assertTrue(first.exists())
+            assertEquals("udpconfig.json", first.name)
+            assertEquals("{\"a\":1}", first.readText())
+            val second = com.example.vpn.UdpHysteriaEngine.writeUdpConfigFile(tempDir, "{\"a\":2}")
+            assertEquals("{\"a\":2}", second.readText())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun udpHysteriaEngine_classifiesReferenceStatusAndErrorLines() {
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.Connected,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("INFO connected to server"),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.Connected,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("SOCKS5 server listening on 127.0.0.1:10808"),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.UdpRunning,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("UDP running"),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.AuthError,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("failed to connect: authentication failed"),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.AuthError,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("auth error"),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.Reconnecting,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("reconnecting..."),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.NetworkUnreachable,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("connect: network is unreachable"),
+        )
+        assertTrue(
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("exiting")
+                is com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.FatalError,
+        )
+        assertTrue(
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("unknown command \"foo\"")
+                is com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.FatalError,
+        )
+    }
 }

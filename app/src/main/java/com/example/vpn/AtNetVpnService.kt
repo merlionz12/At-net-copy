@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -25,7 +27,6 @@ import com.example.data.repository.AppPreferences
 import com.example.data.repository.ConfigRepository
 import com.v2ray.ang.service.TProxyService
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,7 +38,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -53,6 +53,7 @@ class AtNetVpnService : VpnService() {
     private var sshEngine: SshTunnelEngine? = null
     private var openVpnEngine: OpenVpnManagementEngine? = null
     private var openVpnRelay: OpenVpnTransportRelay? = null
+    private var udpHysteriaEngine: UdpHysteriaEngine? = null
     private var nativeTProxyActive: Boolean = false
     private var nativeProcess: Process? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -62,8 +63,23 @@ class AtNetVpnService : VpnService() {
     private val connectAttemptCounter = AtomicLong(0L)
     private val userRequestedStop = AtomicBoolean(false)
     private val liveReconnectCount = AtomicLong(0L)
+    private val networkCallbackRegistered = AtomicBoolean(false)
     @Volatile
     private var activeCandidateCursor = 0
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            VpnRuntimeState.log(LogLevel.INFO, "Available network", LogStyle.DEFAULT)
+        }
+
+        override fun onLost(network: Network) {
+            VpnRuntimeState.log(LogLevel.WARN, "Network lost", LogStyle.WARNING)
+        }
+
+        override fun onUnavailable() {
+            VpnRuntimeState.log(LogLevel.WARN, "Network unavailable", LogStyle.WARNING)
+        }
+    }
 
     private val totalUp = AtomicLong(0L)
     private val totalDown = AtomicLong(0L)
@@ -273,6 +289,7 @@ class AtNetVpnService : VpnService() {
         if (prefs.wakeLockEnabled) {
             acquireWakeLock()
         }
+        registerNetworkCallback()
 
         val maxAttempts = candidates.size.coerceAtLeast(1)
         for (step in 0 until maxAttempts) {
@@ -394,6 +411,9 @@ class AtNetVpnService : VpnService() {
     private fun isNonRetryableStartupError(errMsg: String): Boolean {
         return errMsg.contains("AUTH_FAILED", ignoreCase = true) ||
             errMsg.contains("authentication failed", ignoreCase = true) ||
+            errMsg.contains("Invalid Authentication", ignoreCase = true) ||
+            errMsg.contains("auth error", ignoreCase = true) ||
+            errMsg.contains("unknown command", ignoreCase = true) ||
             errMsg.contains("Options error:", ignoreCase = true) ||
             errMsg.contains("failed ELF", ignoreCase = true) ||
             errMsg.contains("is empty", ignoreCase = true) ||
@@ -458,6 +478,9 @@ class AtNetVpnService : VpnService() {
                 add(srv.nameserverDomain)
                 add(srv.v2rayRawUri)
                 srv.parseHostCandidates().forEach { (h, _) -> add(h) }
+                if (srv.udpConfigJson.isNotBlank()) {
+                    addAll(UdpHysteriaEngine.extractSensitiveTermsFromUdpJson(srv.udpConfigJson))
+                }
             }
             ovpnRemotes.forEach { ep -> add(ep.host) }
             add(tweak.remoteProxyHost)
@@ -892,52 +915,29 @@ class AtNetVpnService : VpnService() {
             ProtocolType.HYSTERIA2 -> {
                 val hy2Bin = NativeBinaryLocator.findHysteriaBinary(applicationContext)
                     ?: throw IllegalStateException("libhysteria.so failed ELF/ABI validation")
+                if (server.host.isBlank() && server.udpConfigJson.isBlank()) {
+                    throw IllegalArgumentException("UDP Hysteria host or UDP Config JSON is empty")
+                }
                 VpnRuntimeState.log(LogLevel.INFO, "Starting UDP", LogStyle.DEFAULT)
                 VpnRuntimeState.log(LogLevel.PROTOCOL, "Starting UDP Hysteria", LogStyle.BOLD)
 
-                val hy2Cfg = buildHysteriaConfigJson(server, tweak, socksPort)
-                val cfgFile = File(filesDir, "active_hysteria2.json")
-                cfgFile.writeText(hy2Cfg)
-
-                val hy2Ready = CompletableDeferred<Result<Unit>>()
-                launchNativeProcess(
-                    command = listOf(hy2Bin.absolutePath, "client", "-c", cfgFile.absolutePath),
-                    tag = "Hysteria2",
-                    streamRawLogs = false,
-                    onLine = { line ->
-                        val lower = line.lowercase()
-                        when {
-                            lower.contains("failed to connect") ||
-                                lower.contains("authentication failed") ||
-                                lower.contains("fatal") -> {
-                                if (!hy2Ready.isCompleted) {
-                                    hy2Ready.complete(Result.failure(IllegalStateException(line)))
-                                }
-                            }
-                            lower.contains("connected to server") ||
-                                lower.contains("socks5 server listening") ||
-                                (lower.contains("connected") && !lower.contains("disconnected")) -> {
-                                if (!hy2Ready.isCompleted) {
-                                    hy2Ready.complete(Result.success(Unit))
-                                }
-                            }
-                        }
+                val engine = UdpHysteriaEngine(
+                    context = applicationContext,
+                    scope = serviceScope,
+                    onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
+                    onStatusDetail = { detail ->
+                        VpnRuntimeState.updateTelemetry { it.copy(statusDetail = detail) }
                     },
-                    onExit = { code ->
-                        if (!hy2Ready.isCompleted) {
-                            hy2Ready.complete(
-                                Result.failure(IllegalStateException("Hysteria2 exited (code $code)")),
-                            )
-                        }
-                    },
+                    onConnectionLost = { reason -> triggerAutoReconnectOnDrop(reason) },
                 )
-                withTimeout(12_000L) {
-                    hy2Ready.await().getOrThrow()
-                }
-                VpnRuntimeState.log(LogLevel.PROTOCOL, "UDP Connected Successfully", LogStyle.SUCCESS_GREEN)
-                VpnRuntimeState.log(LogLevel.INFO, "You are ready to go", LogStyle.READY_ORANGE)
-                VpnRuntimeState.log(LogLevel.INFO, "Connected", LogStyle.BOLD)
-                socksPort
+                udpHysteriaEngine = engine
+                engine.start(
+                    hysteriaBinary = hy2Bin,
+                    server = server,
+                    tweak = tweak,
+                    socksPort = socksPort,
+                    disableUdp = !prefs.udpForwardingEnabled,
+                )
             }
 
             ProtocolType.DNSTT -> {
@@ -1013,58 +1013,6 @@ class AtNetVpnService : VpnService() {
         throw IllegalStateException("Timed out waiting for built-in engine listener on $host:$port")
     }
 
-    private fun buildHysteriaConfigJson(server: ServerProfile, tweak: TweakProfile, socksPort: Int): String {
-        val effectivePort = if (server.udpPort > 0 && server.port <= 0) server.udpPort else server.port
-        val serverEndpoint = if (server.portHoppingRange.isNotBlank()) {
-            "${server.host}:${server.portHoppingRange}"
-        } else {
-            "${server.host}:$effectivePort"
-        }
-        val effectiveAuth = when {
-            server.username.isNotBlank() && server.password.isNotBlank() && !server.password.contains(":") ->
-                "${server.username}:${server.password}"
-            server.password.isNotBlank() -> server.password
-            else -> server.username
-        }
-        val root = JSONObject()
-            .put("server", serverEndpoint)
-            .put("auth", effectiveAuth)
-            .put("lazy", false)
-            .put(
-                "bandwidth",
-                JSONObject()
-                    .put("up", "${server.upMbps} mbps")
-                    .put("down", "${server.downMbps} mbps"),
-            )
-            .put(
-                "tls",
-                JSONObject()
-                    .put("sni", tweak.sniHost.ifBlank { server.host })
-                    .put("insecure", server.allowInsecure),
-            )
-            .put(
-                "socks5",
-                JSONObject().put("listen", "127.0.0.1:$socksPort"),
-            )
-        if (server.portHoppingRange.isNotBlank()) {
-            root.put(
-                "transport",
-                JSONObject()
-                    .put("type", "udp")
-                    .put("udp", JSONObject().put("hopInterval", "30s")),
-            )
-        }
-        if (server.obfsPassword.isNotBlank()) {
-            root.put(
-                "obfs",
-                JSONObject()
-                    .put("type", "salamander")
-                    .put("salamander", JSONObject().put("password", server.obfsPassword)),
-            )
-        }
-        return root.toString(2)
-    }
-
     private fun launchNativeProcess(
         command: List<String>,
         tag: String,
@@ -1137,7 +1085,7 @@ class AtNetVpnService : VpnService() {
                     ProtocolType.SSH ->
                         if (sshEngine?.isSessionConnected() == false) "SSH session dropped" else null
                     ProtocolType.HYSTERIA2 ->
-                        if (nativeProcess != null && runCatching { nativeProcess?.exitValue() }.isSuccess) {
+                        if (udpHysteriaEngine?.isRunning() == false) {
                             "UDP Hysteria connection dropped"
                         } else {
                             null
@@ -1210,6 +1158,7 @@ class AtNetVpnService : VpnService() {
             connectJob?.isActive == true ||
             openVpnEngine != null ||
             sshEngine != null ||
+            udpHysteriaEngine != null ||
             nativeTProxyActive ||
             nativeProcess != null ||
             tunInterface != null
@@ -1234,12 +1183,16 @@ class AtNetVpnService : VpnService() {
     }
 
     private fun cleanupActiveTunnel(clearSensitive: Boolean = true) {
+        unregisterNetworkCallback()
         VpnTetheringProxy.setUpstreamSocksPort(null)
         val stoppedProto = activeSessionProtocol
         val hadTProxy = nativeTProxyActive
 
         runCatching { sshEngine?.stop(emitStopLogs = true) }
         sshEngine = null
+
+        runCatching { udpHysteriaEngine?.stop(emitDisconnectLog = true) }
+        udpHysteriaEngine = null
 
         if (hadTProxy) {
             if (stoppedProto == ProtocolType.SSH) {
@@ -1264,6 +1217,26 @@ class AtNetVpnService : VpnService() {
         releaseWakeLock()
         if (clearSensitive) {
             VpnRuntimeState.clearSensitiveTerms()
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (!networkCallbackRegistered.compareAndSet(false, true)) return
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.registerDefaultNetworkCallback(networkCallback)
+        }.onFailure {
+            networkCallbackRegistered.set(false)
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (!networkCallbackRegistered.compareAndSet(true, false)) return
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(networkCallback)
         }
     }
 
