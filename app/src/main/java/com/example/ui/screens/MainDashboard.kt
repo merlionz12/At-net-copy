@@ -498,7 +498,7 @@ fun AtNetVpnDashboard(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .clickable {
+                                .clickable(enabled = !uiState.isV2rayMode) {
                                     serverSheetInitialFilter = telemetry.activeProtocol
                                     showServerSheet = true
                                 }
@@ -612,50 +612,57 @@ fun AtNetVpnDashboard(
 
                     Spacer(Modifier.height(10.dp))
 
-                    // Spinner 1: Server Selection Card
-                    val selectedServer = uiState.selectedServer
-                    SelectorCard(
-                        testTag = "server_selector_card",
-                        title = selectedServer?.name ?: "Auto Select Server",
-                        subtitle = when {
-                            selectedServer == null -> "Random Server"
-                            selectedServer.isAutoSelect -> "Random Server"
-                            else -> "${selectedServer.protocol.badgeLabel} • ${selectedServer.host}:${selectedServer.port}"
-                        },
-                        leadingIcon = {
-                            Box(
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(EmeraldSoftContainer)
-                                    .border(1.dp, EmeraldPrimary.copy(alpha = 0.25f), RoundedCornerShape(10.dp)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Storage,
-                                    contentDescription = null,
-                                    tint = EmeraldPrimary,
-                                    modifier = Modifier.size(24.dp),
-                                )
-                            }
-                        },
-                        onClick = {
-                            serverSheetInitialFilter = null
-                            showServerSheet = true
-                        },
-                    )
+                    // Spinner 1: Server Selection Card (hidden & disabled when V2RAY tweak is active)
+                    if (!uiState.isV2rayMode) {
+                        val selectedServer = uiState.selectedServer
+                        SelectorCard(
+                            testTag = "server_selector_card",
+                            title = selectedServer?.name ?: "Select Server",
+                            subtitle = when {
+                                selectedServer == null -> "Tap to add Custom Server"
+                                else -> "${selectedServer.protocol.badgeLabel} • ${selectedServer.host.ifBlank { "Profile" }}:${selectedServer.port}"
+                            },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(EmeraldSoftContainer)
+                                        .border(1.dp, EmeraldPrimary.copy(alpha = 0.25f), RoundedCornerShape(10.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Storage,
+                                        contentDescription = null,
+                                        tint = EmeraldPrimary,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
+                            },
+                            onClick = {
+                                serverSheetInitialFilter = null
+                                showServerSheet = true
+                            },
+                        )
 
-                    Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(10.dp))
+                    }
 
                     // Spinner 2: Tweak / Payload Selection Card
                     val selectedTweak = uiState.selectedTweak
                     SelectorCard(
                         testTag = "tweak_selector_card",
-                        title = selectedTweak?.name ?: "Wifi & Mobile DATA",
-                        subtitle = if (selectedTweak != null) {
-                            "${selectedTweak.networkTag} • ${selectedTweak.setupMode.displayName}"
-                        } else {
-                            "Universal"
+                        title = selectedTweak?.name ?: "Select Payload / Tweak",
+                        subtitle = when {
+                            selectedTweak == null -> "Tap to add Custom Tweak"
+                            selectedTweak.isV2rayTweak() -> buildString {
+                                append("V2ray • ")
+                                append(if (selectedTweak.v2rayUseUri) "URI" else selectedTweak.v2rayNetwork)
+                                if (selectedTweak.v2rayTlsEnabled) append(" • ${selectedTweak.tlsVersion}")
+                            }
+                            selectedTweak.isSslMode() ->
+                                "${selectedTweak.networkTag} • ${selectedTweak.setupMode.displayName} • ${selectedTweak.tlsVersion}"
+                            else -> "${selectedTweak.networkTag} • ${selectedTweak.setupMode.displayName}"
                         },
                         leadingIcon = {
                             Row(
@@ -760,7 +767,18 @@ fun AtNetVpnDashboard(
                             if (telemetry.status == ConnectionStatus.DISCONNECTED ||
                                 telemetry.status == ConnectionStatus.ERROR
                             ) {
-                                onRequestConnect()
+                                when {
+                                    !uiState.isV2rayMode && uiState.selectedServer == null -> {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Add a Custom Server first")
+                                        }
+                                        showCustomServerEditor = true
+                                    }
+                                    uiState.isV2rayMode && uiState.selectedTweak == null -> {
+                                        showCustomTweakEditor = true
+                                    }
+                                    else -> onRequestConnect()
+                                }
                             } else {
                                 onRequestDisconnect()
                             }
@@ -805,7 +823,7 @@ fun AtNetVpnDashboard(
         }
     }
 
-    if (showServerSheet) {
+    if (showServerSheet && !uiState.isV2rayMode) {
         ServerSelectorSheet(
             servers = uiState.servers,
             selectedServerId = uiState.preferences.selectedServerId,

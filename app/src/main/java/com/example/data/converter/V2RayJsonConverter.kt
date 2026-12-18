@@ -3,8 +3,10 @@ package com.example.data.converter
 import android.net.Uri
 import android.util.Base64
 import com.example.data.model.SetupMode
+import com.example.data.model.TlsVersionOption
 import com.example.data.model.TweakProfile
 import com.example.data.model.V2rayNetworkType
+import com.example.data.model.V2rayProtocolOption
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -26,6 +28,94 @@ object V2RayJsonConverter {
                 "Unsupported URI scheme. Expected vmess://, vless://, or trojan://"
             )
         }
+
+        return buildFullXrayConfig(proxyOutbound).toString(2)
+    }
+
+    fun buildConfigFromTweak(tweak: TweakProfile): String {
+        val address = tweak.v2rayAddress.trim().takeIf { it.isNotEmpty() && it != "[host]" }
+            ?: throw IllegalArgumentException("Please enter V2Ray Address or check 'uri' in Custom Tweak setup")
+        val port = tweak.v2rayPort.takeIf { it > 0 } ?: 443
+        val credential = tweak.v2rayUuid.trim().ifEmpty {
+            throw IllegalArgumentException("Please enter V2Ray UUID / Password or check 'uri' in Custom Tweak setup")
+        }
+        val proto = V2rayProtocolOption.fromString(tweak.v2rayProtocol)
+        val network = V2rayNetworkType.entries
+            .firstOrNull { it.displayName.equals(tweak.v2rayNetwork, ignoreCase = true) }
+            ?.xrayNetwork ?: "ws"
+        val security = if (tweak.v2rayTlsEnabled) "tls" else "none"
+        val wsHost = tweak.wsHost.trim().takeIf { it.isNotEmpty() && it != "[host]" }.orEmpty()
+        val sni = tweak.sniHost.trim().takeIf { it.isNotEmpty() && it != "[host]" }
+            ?: wsHost.ifEmpty { address }
+        val wsPath = tweak.wsPath.trim().ifEmpty { "/" }
+
+        val settings = when (proto) {
+            V2rayProtocolOption.TROJAN -> JSONObject().put(
+                "servers",
+                JSONArray().put(
+                    JSONObject()
+                        .put("address", address)
+                        .put("port", port)
+                        .put("password", credential),
+                ),
+            )
+            V2rayProtocolOption.VMESS -> JSONObject().put(
+                "vnext",
+                JSONArray().put(
+                    JSONObject()
+                        .put("address", address)
+                        .put("port", port)
+                        .put(
+                            "users",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("id", credential)
+                                    .put("alterId", 0)
+                                    .put("security", "auto"),
+                            ),
+                        ),
+                ),
+            )
+            V2rayProtocolOption.VLESS -> JSONObject().put(
+                "vnext",
+                JSONArray().put(
+                    JSONObject()
+                        .put("address", address)
+                        .put("port", port)
+                        .put(
+                            "users",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("id", credential)
+                                    .put("encryption", "none"),
+                            ),
+                        ),
+                ),
+            )
+        }
+
+        val streamSettings = buildStreamSettings(
+            network = network,
+            security = security,
+            sni = sni,
+            host = wsHost,
+            path = wsPath,
+            headerType = "none",
+            serviceName = wsPath.trimStart('/'),
+            alpn = "",
+            fp = "",
+            pbk = "",
+            sid = "",
+            spx = "",
+            allowInsecure = false,
+            tlsVersion = tweak.tlsVersion,
+        )
+
+        val proxyOutbound = JSONObject()
+            .put("tag", "proxy")
+            .put("protocol", proto.protocolKey)
+            .put("settings", settings)
+            .put("streamSettings", streamSettings)
 
         return buildFullXrayConfig(proxyOutbound).toString(2)
     }
@@ -111,6 +201,7 @@ object V2RayJsonConverter {
             }
         }
 
+        val resolvedTlsVer = TlsVersionOption.fromString(tweak.tlsVersion)
         val shouldApplySni = overrideSni.isNotEmpty() && (
             tweak.setupMode == SetupMode.V2RAY_SNI_OVERRIDE ||
                 tweak.setupMode == SetupMode.SSL_SNI ||
@@ -132,15 +223,32 @@ object V2RayJsonConverter {
                         streamSettings.put("tlsSettings", it)
                     }
                     tls.put("serverName", overrideSni)
+                    if (tweak.tlsVersion.isNotBlank()) {
+                        tls.put("minVersion", resolvedTlsVer.xrayVersion)
+                        tls.put("maxVersion", resolvedTlsVer.xrayVersion)
+                    }
                 }
                 else -> {
                     streamSettings.put("security", "tls")
                     val tls = streamSettings.optJSONObject("tlsSettings") ?: JSONObject()
                     tls.put("serverName", overrideSni)
                     tls.put("allowInsecure", false)
+                    if (tweak.tlsVersion.isNotBlank()) {
+                        tls.put("minVersion", resolvedTlsVer.xrayVersion)
+                        tls.put("maxVersion", resolvedTlsVer.xrayVersion)
+                    }
                     streamSettings.put("tlsSettings", tls)
                 }
             }
+        } else if (streamSettings.optString("security").equals("tls", ignoreCase = true) &&
+            tweak.tlsVersion.isNotBlank() &&
+            (!isV2rayTweak || tweak.v2rayTlsEnabled)
+        ) {
+            val tls = streamSettings.optJSONObject("tlsSettings") ?: JSONObject().also {
+                streamSettings.put("tlsSettings", it)
+            }
+            tls.put("minVersion", resolvedTlsVer.xrayVersion)
+            tls.put("maxVersion", resolvedTlsVer.xrayVersion)
         }
 
         val isXhttpNeed = tweak.serverNeed.equals("XHTTP", ignoreCase = true)
@@ -530,6 +638,7 @@ object V2RayJsonConverter {
         sid: String,
         spx: String,
         allowInsecure: Boolean,
+        tlsVersion: String = "",
     ): JSONObject {
         val stream = JSONObject()
             .put("network", network)
@@ -596,6 +705,11 @@ object V2RayJsonConverter {
                     .put("allowInsecure", allowInsecure)
                 if (sni.isNotEmpty()) {
                     tlsSettings.put("serverName", sni)
+                }
+                if (tlsVersion.isNotBlank()) {
+                    val resolvedVer = TlsVersionOption.fromString(tlsVersion).xrayVersion
+                    tlsSettings.put("minVersion", resolvedVer)
+                    tlsSettings.put("maxVersion", resolvedVer)
                 }
                 if (fp.isNotEmpty()) {
                     tlsSettings.put("fingerprint", fp)

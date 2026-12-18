@@ -22,12 +22,15 @@ import com.example.data.model.TweakProfile
 import com.example.data.repository.AppPreferences
 import com.example.data.repository.ConfigRepository
 import com.v2ray.ang.service.TProxyService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -53,6 +56,7 @@ class AtNetVpnService : VpnService() {
     private var activeSessionProtocol: ProtocolType? = null
     private var telemetryJob: Job? = null
     private var connectJob: Job? = null
+    private val connectAttemptCounter = AtomicLong(0L)
 
     private val totalUp = AtomicLong(0L)
     private val totalDown = AtomicLong(0L)
@@ -73,9 +77,13 @@ class AtNetVpnService : VpnService() {
             }
             ACTION_CONNECT, null -> {
                 promoteToForeground("Connecting...")
-                connectJob?.cancel()
+                val previousJob = connectJob
+                val attemptId = connectAttemptCounter.incrementAndGet()
                 connectJob = serviceScope.launch {
-                    connectPipeline()
+                    runCatching { previousJob?.cancelAndJoin() }
+                    if (attemptId == connectAttemptCounter.get()) {
+                        connectPipeline(attemptId)
+                    }
                 }
             }
         }
@@ -99,7 +107,7 @@ class AtNetVpnService : VpnService() {
         return caps
     }
 
-    private suspend fun connectPipeline() {
+    private suspend fun connectPipeline(attemptId: Long) {
         cleanupActiveTunnel()
         totalUp.set(0L)
         totalDown.set(0L)
@@ -119,15 +127,75 @@ class AtNetVpnService : VpnService() {
         val servers = repository.loadServers()
         val tweaks = repository.loadTweaks()
 
-        val selectedRawServer = servers.firstOrNull { it.id == prefs.selectedServerId }
-            ?: servers.first()
-        val selectedTweak = tweaks.firstOrNull { it.id == prefs.selectedTweakId }
-            ?: tweaks.first()
+        val selectedTweakOrNull = tweaks.firstOrNull { it.id == prefs.selectedTweakId }
+            ?: tweaks.firstOrNull()
+        val isV2rayTweak = selectedTweakOrNull?.isV2rayTweak() == true
 
-        val resolvedServer = if (selectedRawServer.isAutoSelect) {
-            resolveBestServer(servers, selectedTweak)
+        val selectedTweak = selectedTweakOrNull ?: TweakProfile(
+            id = "direct_fallback",
+            name = "Direct",
+            networkTag = "Universal",
+            tunnelType = "Direct",
+            supportedProtocols = ProtocolType.entries,
+            setupMode = SetupMode.DIRECT,
+        )
+
+        val resolvedServer: ServerProfile
+        val displayServerName: String
+        if (isV2rayTweak) {
+            // Never read Server Spinner when V2Ray is selected in Payload Spinner
+            val uriHost = if (selectedTweak.v2rayUseUri && selectedTweak.v2rayUri.isNotBlank()) {
+                runCatching { android.net.Uri.parse(selectedTweak.v2rayUri.trim()).host.orEmpty() }
+                    .getOrDefault("")
+            } else {
+                ""
+            }
+            val uriPort = if (selectedTweak.v2rayUseUri && selectedTweak.v2rayUri.isNotBlank()) {
+                runCatching { android.net.Uri.parse(selectedTweak.v2rayUri.trim()).port.takeIf { it > 0 } ?: 443 }
+                    .getOrDefault(443)
+            } else {
+                443
+            }
+            val targetHost = if (selectedTweak.v2rayUseUri) {
+                uriHost
+            } else {
+                selectedTweak.v2rayAddress.trim().takeUnless { it == "[host]" }.orEmpty()
+            }
+            val targetPort = if (selectedTweak.v2rayUseUri) {
+                uriPort
+            } else {
+                selectedTweak.v2rayPort.takeIf { it > 0 } ?: 443
+            }
+            resolvedServer = ServerProfile(
+                id = selectedTweak.id,
+                name = selectedTweak.name,
+                countryCode = "UN",
+                isCustom = true,
+                protocol = ProtocolType.V2RAY,
+                host = targetHost,
+                port = targetPort,
+                sslPort = targetPort,
+                v2rayRawUri = if (selectedTweak.v2rayUseUri) selectedTweak.v2rayUri else "",
+            )
+            displayServerName = selectedTweak.name
         } else {
-            selectedRawServer
+            val rawServer = servers.firstOrNull { it.id == prefs.selectedServerId }
+                ?: servers.firstOrNull()
+            if (rawServer == null) {
+                val msg = "No Server configured. Add a server via Custom Setup first."
+                VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(status = ConnectionStatus.ERROR, statusDetail = msg)
+                }
+                stopSelfSafely()
+                return
+            }
+            resolvedServer = if (rawServer.isAutoSelect) {
+                resolveBestServer(servers, selectedTweak)
+            } else {
+                rawServer
+            }
+            displayServerName = resolvedServer.name
         }
 
         activeSessionProtocol = resolvedServer.protocol
@@ -139,11 +207,7 @@ class AtNetVpnService : VpnService() {
             it.copy(
                 status = ConnectionStatus.CONNECTING,
                 activeProtocol = resolvedServer.protocol,
-                activeServerName = if (selectedRawServer.isAutoSelect) {
-                    "Auto (${resolvedServer.name})"
-                } else {
-                    resolvedServer.name
-                },
+                activeServerName = displayServerName,
                 activeTweakName = selectedTweak.name,
                 bytesUp = 0L,
                 bytesDown = 0L,
@@ -263,7 +327,20 @@ class AtNetVpnService : VpnService() {
                 }
                 startTelemetryLoop(prefs.remainingMillis)
                 return
+            } catch (timeout: TimeoutCancellationException) {
+                if (attemptId != connectAttemptCounter.get()) return
+                val errMsg = "OpenVPN handshake timed out (35s)"
+                VpnRuntimeState.log(LogLevel.ERROR, errMsg, LogStyle.ERROR)
+                cleanupActiveTunnel()
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(status = ConnectionStatus.ERROR, statusDetail = errMsg)
+                }
+                stopSelfSafely()
+                return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) {
+                if (attemptId != connectAttemptCounter.get()) return
                 val errMsg = t.message ?: t.javaClass.simpleName
                 VpnRuntimeState.log(LogLevel.ERROR, "OpenVPN startup error: $errMsg", LogStyle.ERROR)
                 cleanupActiveTunnel()
@@ -292,7 +369,20 @@ class AtNetVpnService : VpnService() {
         val upstreamSocksPort: Int?
         try {
             upstreamSocksPort = startProtocolCore(resolvedServer, selectedTweak, prefs, caps)
+        } catch (timeout: TimeoutCancellationException) {
+            if (attemptId != connectAttemptCounter.get()) return
+            val errMsg = "${resolvedServer.protocol.badgeLabel} connection timed out"
+            VpnRuntimeState.log(LogLevel.ERROR, errMsg, LogStyle.ERROR)
+            cleanupActiveTunnel()
+            VpnRuntimeState.updateTelemetry {
+                it.copy(status = ConnectionStatus.ERROR, statusDetail = errMsg)
+            }
+            stopSelfSafely()
+            return
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
+            if (attemptId != connectAttemptCounter.get()) return
             val errMsg = t.message ?: t.javaClass.simpleName
             VpnRuntimeState.log(LogLevel.ERROR, "Connection error: $errMsg", LogStyle.ERROR)
             cleanupActiveTunnel()
@@ -501,14 +591,31 @@ class AtNetVpnService : VpnService() {
                     )
                 }
                 VpnRuntimeState.log(LogLevel.PROTOCOL, "Starting V2Ray Core (libgojni.so)", LogStyle.BOLD)
+                val v2rayTweakMode = tweak.isV2rayTweak()
                 val baseJson = when {
-                    tweak.v2rayUseUri && tweak.v2rayUri.isNotBlank() ->
+                    v2rayTweakMode && tweak.v2rayUseUri && tweak.v2rayUri.isNotBlank() ->
                         V2RayJsonConverter.convertUriToJson(tweak.v2rayUri)
-                    server.v2rayFullJson.isNotBlank() -> server.v2rayFullJson
-                    server.v2rayRawUri.isNotBlank() -> V2RayJsonConverter.convertUriToJson(server.v2rayRawUri)
-                    else -> throw IllegalArgumentException("No V2Ray URI or JSON provided for ${server.name}")
+                    v2rayTweakMode && !tweak.v2rayUseUri ->
+                        V2RayJsonConverter.buildConfigFromTweak(tweak)
+                    !v2rayTweakMode && tweak.v2rayUseUri && tweak.v2rayUri.isNotBlank() ->
+                        V2RayJsonConverter.convertUriToJson(tweak.v2rayUri)
+                    !v2rayTweakMode && server.v2rayFullJson.isNotBlank() ->
+                        server.v2rayFullJson
+                    !v2rayTweakMode && server.v2rayRawUri.isNotBlank() ->
+                        V2RayJsonConverter.convertUriToJson(server.v2rayRawUri)
+                    else -> throw IllegalArgumentException(
+                        if (v2rayTweakMode) {
+                            "No V2Ray URI or Address/UUID configured for tweak '${tweak.name}'"
+                        } else {
+                            "No V2Ray URI or JSON provided for ${server.name}"
+                        },
+                    )
                 }
-                val tweakedJson = V2RayJsonConverter.applyTweakToXrayJson(baseJson, tweak, server.host)
+                val tweakedJson = V2RayJsonConverter.applyTweakToXrayJson(
+                    baseJson = baseJson,
+                    tweak = tweak,
+                    serverHost = if (v2rayTweakMode) "" else server.host,
+                )
                 val finalJson = V2RayJsonConverter.applySettingsToXrayJson(
                     baseJson = tweakedJson,
                     localSocksPort = socksPort,
@@ -825,6 +932,7 @@ class AtNetVpnService : VpnService() {
     }
 
     private fun disconnectVpn(reason: String) {
+        connectAttemptCounter.incrementAndGet()
         connectJob?.cancel()
         telemetryJob?.cancel()
         cleanupActiveTunnel()

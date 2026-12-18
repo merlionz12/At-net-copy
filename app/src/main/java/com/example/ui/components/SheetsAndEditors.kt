@@ -148,7 +148,11 @@ fun ServerSelectorSheet(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "${servers.size} nodes across 5 protocols",
+                        text = if (servers.isEmpty()) {
+                            "No custom servers configured"
+                        } else {
+                            "${servers.size} custom server${if (servers.size == 1) "" else "s"}"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -212,27 +216,63 @@ fun ServerSelectorSheet(
             }
 
             Spacer(Modifier.height(8.dp))
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(420.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-            ) {
-                items(filtered, key = { it.id }) { server ->
-                    val isSelected = server.id == selectedServerId
-                    val ping = latencies[server.id]
-                    ServerRowCard(
-                        server = server,
-                        isSelected = isSelected,
-                        pingMs = ping,
-                        onClick = { onSelect(server) },
-                        onDelete = if (server.isCustom && !server.isAutoSelect) {
-                            { onDeleteCustom(server.id) }
-                        } else {
-                            null
-                        },
-                    )
+            if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Dns,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            text = if (servers.isEmpty()) {
+                                "No custom servers added yet"
+                            } else {
+                                "No servers match the filter"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        if (servers.isEmpty()) {
+                            Button(onClick = onOpenCustomEditor) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Add Custom Server")
+                            }
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                ) {
+                    items(filtered, key = { it.id }) { server ->
+                        val isSelected = server.id == selectedServerId
+                        val ping = latencies[server.id]
+                        ServerRowCard(
+                            server = server,
+                            isSelected = isSelected,
+                            pingMs = ping,
+                            onClick = { onSelect(server) },
+                            onDelete = if (server.isCustom && !server.isAutoSelect) {
+                                { onDeleteCustom(server.id) }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -429,79 +469,116 @@ fun TweakSelectorSheet(
             }
 
             Spacer(Modifier.height(8.dp))
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(400.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-            ) {
-                items(filtered, key = { it.id }) { tweak ->
-                    val isSelected = tweak.id == selectedTweakId
-                    val compatible = activeProtocol in tweak.supportedProtocols
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { onSelect(tweak) }
-                            .testTag("tweak_item_${tweak.id}"),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (isSelected) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                            },
-                        ),
-                        border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+            if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            text = if (tweaks.isEmpty()) {
+                                "No custom payloads or tweaks added yet"
+                            } else {
+                                "No tweaks match the filter"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        if (tweaks.isEmpty()) {
+                            Button(onClick = onOpenCustomTweak) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Add Custom Payload")
+                            }
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(400.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                ) {
+                    items(filtered, key = { it.id }) { tweak ->
+                        val isSelected = tweak.id == selectedTweakId
+                        val compatible = activeProtocol in tweak.supportedProtocols
+                        Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { onSelect(tweak) }
+                                .testTag("tweak_item_${tweak.id}"),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isSelected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                },
+                            ),
+                            border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = tweak.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = buildString {
-                                        append(tweak.tweakInfo.ifBlank { tweak.networkTag })
-                                        append(" • ")
-                                        append(tweak.tunnelType.ifBlank { tweak.setupMode.displayName })
-                                        if (tweak.sniHost.isNotBlank()) append(" • SNI ${tweak.sniHost}")
-                                        if (!compatible) append(" (Switches best node)")
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (tweak.isCustom) {
-                                IconButton(onClick = { onDeleteCustom(tweak.id) }) {
-                                    Icon(
-                                        Icons.Rounded.Delete,
-                                        contentDescription = "Delete Custom Tweak",
-                                        tint = MaterialTheme.colorScheme.error,
-                                    )
-                                }
-                            } else if (isSelected) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = "Selected Tweak",
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tweak.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(tweak.tweakInfo.ifBlank { tweak.networkTag })
+                                            append(" • ")
+                                            append(tweak.tunnelType.ifBlank { tweak.setupMode.displayName })
+                                            if (tweak.isSslMode()) append(" • ${tweak.tlsVersion}")
+                                            if (tweak.sniHost.isNotBlank()) append(" • SNI ${tweak.sniHost}")
+                                            if (!compatible && !tweak.isV2rayTweak()) append(" (Switches best node)")
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (tweak.isCustom) {
+                                    IconButton(onClick = { onDeleteCustom(tweak.id) }) {
+                                        Icon(
+                                            Icons.Rounded.Delete,
+                                            contentDescription = "Delete Custom Tweak",
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                } else if (isSelected) {
+                                    Icon(
+                                        Icons.Rounded.CheckCircle,
+                                        contentDescription = "Selected Tweak",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
                             }
                         }
                     }

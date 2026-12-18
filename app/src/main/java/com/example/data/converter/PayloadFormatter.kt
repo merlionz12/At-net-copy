@@ -112,14 +112,19 @@ object PayloadFormatter {
             selected = parts[Math.floorMod(step, parts.size)]
         }
 
-        val proxyHost = if (tweak.useDefaultProxy || tweak.remoteProxyHost.isBlank()) {
+        val rawProxyHost = if (tweak.useDefaultProxy || tweak.remoteProxyHost.isBlank()) {
             server.host
         } else {
-            tweak.remoteProxyHost.trim()
+            tweak.remoteProxyHost.trim().substringBefore(':').replace("[host]", server.host)
         }
-        val sniHost = tweak.sniHost.trim().ifBlank { server.host }
+        val sniHost = resolveSniRotation(tweak.sniHost, server.host)
+        val wsHost = tweak.wsHost.trim().replace("[host]", server.host).ifBlank { sniHost }
 
         var expanded = selected
+            .replace("[sni]", sniHost)
+            .replace("[ws_host]", wsHost)
+            .replace("[ws_path]", tweak.wsPath.ifBlank { "/" })
+            .replace("[proxy]", "$rawProxyHost:${tweak.remoteProxyPort}")
             .replace("[rlb]", server.host)
             .replace("[real_raw]", effectiveFullRaw)
             .replace("[raw]", if (requestLine.isNotBlank()) effectiveRawLine else "$effectiveRawLine\r\n\r\n")
@@ -130,10 +135,6 @@ object PayloadFormatter {
             .replace("[port]", effectivePort.toString())
             .replace("[protocol]", parsedProtocol)
             .replace("[ua]", DEFAULT_USER_AGENT)
-            .replace("[proxy]", "$proxyHost:${tweak.remoteProxyPort}")
-            .replace("[sni]", sniHost)
-            .replace("[ws_host]", tweak.wsHost.ifBlank { sniHost })
-            .replace("[ws_path]", tweak.wsPath.ifBlank { "/" })
 
         expanded = expandRepeaters(expanded)
             .replace("[crlf]", "\r\n")

@@ -53,6 +53,46 @@ enum class V2rayNetworkType(val displayName: String, val xrayNetwork: String) {
     HTTP_UPGRADE("HTTPUpgrade", "httpupgrade"),
 }
 
+enum class TlsVersionOption(
+    val displayName: String,
+    val javaProtocol: String,
+    val xrayVersion: String,
+) {
+    TLS_V1("TLSv1", "TLSv1", "1.0"),
+    TLS_V1_1("TLSv1.1", "TLSv1.1", "1.1"),
+    TLS_V1_2("TLSv1.2", "TLSv1.2", "1.2"),
+    TLS_V1_3("TLSv1.3", "TLSv1.3", "1.3"),
+    ;
+
+    companion object {
+        fun fromString(value: String?): TlsVersionOption {
+            val clean = value?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.displayName.equals(clean, ignoreCase = true) ||
+                    it.javaProtocol.equals(clean, ignoreCase = true) ||
+                    it.xrayVersion.equals(clean, ignoreCase = true)
+            } ?: TLS_V1_2
+        }
+    }
+}
+
+enum class V2rayProtocolOption(val displayName: String, val protocolKey: String) {
+    VLESS("VLESS", "vless"),
+    VMESS("VMess", "vmess"),
+    TROJAN("Trojan", "trojan"),
+    ;
+
+    companion object {
+        fun fromString(value: String?): V2rayProtocolOption {
+            val clean = value?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.displayName.equals(clean, ignoreCase = true) ||
+                    it.protocolKey.equals(clean, ignoreCase = true)
+            } ?: VLESS
+        }
+    }
+}
+
 data class ServerProfile(
     val id: String,
     val name: String,
@@ -103,14 +143,29 @@ data class TweakProfile(
     val remoteProxyHost: String = "",
     val remoteProxyPort: Int = 80,
     val sniHost: String = "",
+    val tlsVersion: String = TlsVersionOption.TLS_V1_2.displayName,
     val wsPath: String = "/",
     val wsHost: String = "",
     // V2ray & Slow DNS tweak parameters
     val v2rayUseUri: Boolean = false,
     val v2rayUri: String = "",
+    val v2rayProtocol: String = V2rayProtocolOption.VLESS.protocolKey,
+    val v2rayUuid: String = "",
     val v2rayNetwork: String = "Websocket",
     val v2rayTlsEnabled: Boolean = true,
     val v2rayAddress: String = "[host]",
     val v2rayPort: Int = 443,
     val bugDns: String = "",
-)
+) {
+    fun isV2rayTweak(): Boolean =
+        setupMode == SetupMode.V2RAY_SNI_OVERRIDE ||
+            targetProtocol == ProtocolType.V2RAY ||
+            tunnelType.equals(TunnelType.V2RAY.displayName, ignoreCase = true) ||
+            (supportedProtocols.size == 1 && supportedProtocols.first() == ProtocolType.V2RAY)
+
+    fun isSslMode(): Boolean =
+        setupMode == SetupMode.SSL_SNI ||
+            setupMode == SetupMode.SSL_PAYLOAD ||
+            tunnelType.contains("SSL", ignoreCase = true) ||
+            (isV2rayTweak() && v2rayTlsEnabled)
+}

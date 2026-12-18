@@ -90,12 +90,17 @@ class SshTunnelEngine(
         if (overrideConnectTarget != null) {
             connectHost = overrideConnectTarget.first
             connectPort = overrideConnectTarget.second
+        } else if (usesProxyTarget && !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
+            val resolvedProxy = OpenVpnTransportRelay.resolveCustomProxyEndpoint(
+                rawProxy = tweak.remoteProxyHost,
+                fallbackHost = server.host.trim(),
+                configuredPort = tweak.remoteProxyPort,
+                defaultPort = serverEffectivePort,
+            )
+            connectHost = resolvedProxy.first
+            connectPort = resolvedProxy.second
         } else {
-            connectHost = if (usesProxyTarget && !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank()) {
-                tweak.remoteProxyHost.trim()
-            } else {
-                server.host.trim()
-            }
+            connectHost = server.host.trim()
             connectPort = if (usesProxyTarget && tweak.remoteProxyPort > 0) {
                 tweak.remoteProxyPort
             } else {
@@ -284,20 +289,44 @@ class SshTunnelEngine(
                 )
             }
 
-            val rawSocket = Socket()
-            val isProtected = vpnService.protect(rawSocket)
-            rawSocket.tcpNoDelay = true
-            rawSocket.soTimeout = 15_000
-            rawSocket.connect(InetSocketAddress(connectHost, connectPort), 12_000)
-
-            val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
-            val activeUpstream: Socket = when (tweak.setupMode) {
-                SetupMode.SSL_SNI,
-                SetupMode.SSL_PAYLOAD,
-                -> wrapWithSniTls(rawSocket, connectHost, connectPort, resolvedSni)
-                else -> rawSocket
+            val rawSocket = Socket().apply {
+                runCatching { bind(InetSocketAddress(0)) }
+                tcpNoDelay = true
+                soTimeout = 15_000
             }
-            upstream = activeUpstream
+            var isProtected = vpnService.protect(rawSocket)
+            if (!isProtected) {
+                runCatching { rawSocket.close() }
+                val fallbackSocket = Socket().apply {
+                    runCatching { bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0)) }
+                    tcpNoDelay = true
+                    soTimeout = 15_000
+                }
+                isProtected = vpnService.protect(fallbackSocket)
+                fallbackSocket.connect(InetSocketAddress(connectHost, connectPort), 12_000)
+                if (!isProtected) {
+                    isProtected = vpnService.protect(fallbackSocket)
+                }
+                val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
+                val activeUpstream: Socket = when (tweak.setupMode) {
+                    SetupMode.SSL_SNI,
+                    SetupMode.SSL_PAYLOAD,
+                    -> wrapWithSniTls(fallbackSocket, connectHost, connectPort, resolvedSni, tweak.tlsVersion)
+                    else -> fallbackSocket
+                }
+                upstream = activeUpstream
+            } else {
+                rawSocket.connect(InetSocketAddress(connectHost, connectPort), 12_000)
+                val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
+                val activeUpstream: Socket = when (tweak.setupMode) {
+                    SetupMode.SSL_SNI,
+                    SetupMode.SSL_PAYLOAD,
+                    -> wrapWithSniTls(rawSocket, connectHost, connectPort, resolvedSni, tweak.tlsVersion)
+                    else -> rawSocket
+                }
+                upstream = activeUpstream
+            }
+            val activeUpstream = upstream!!
 
             val hasPayloadToInject = tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
                 tweak.setupMode == SetupMode.SSL_PAYLOAD ||
@@ -380,6 +409,7 @@ class SshTunnelEngine(
         host: String,
         port: Int,
         sni: String,
+        tlsVersion: String,
     ): SSLSocket {
         val trustAll = arrayOf<TrustManager>(
             object : X509TrustManager {
@@ -399,6 +429,11 @@ class SshTunnelEngine(
             params.serverNames = listOf(SNIHostName(sni))
             sslSocket.sslParameters = params
         }
+        sslSocket.enabledProtocols = OpenVpnTransportRelay.resolveEnabledTlsProtocols(
+            requestedVersion = tlsVersion,
+            supportedProtocols = sslSocket.supportedProtocols,
+            defaultEnabledProtocols = sslSocket.enabledProtocols,
+        )
         onLog(
             LogLevel.PROTOCOL,
             "Enabled Protocols: ${sslSocket.enabledProtocols.joinToString(", ")}",

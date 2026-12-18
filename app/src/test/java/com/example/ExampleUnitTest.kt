@@ -527,4 +527,103 @@ class ExampleUnitTest {
         assertEquals("HTTP PROXY > PAYLOAD", SshTunnelEngine.resolveSshTunnelType(proxyTweak, usesProxy = true))
         assertEquals("DIRECT > PAYLOAD", SshTunnelEngine.resolveSshTunnelType(proxyTweak, usesProxy = false))
     }
+
+    @Test
+    fun tlsVersionAndCustomProxyHelpers_applyExactTlsVersionsAndEndpoints() {
+        assertEquals(
+            4,
+            com.example.data.model.TlsVersionOption.entries.size,
+        )
+        assertEquals(
+            listOf("TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"),
+            com.example.data.model.TlsVersionOption.entries.map { it.displayName },
+        )
+
+        val supported = arrayOf("TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3")
+        val defaults = arrayOf("TLSv1.2", "TLSv1.3")
+        assertEquals(
+            listOf("TLSv1.1"),
+            com.example.vpn.OpenVpnTransportRelay.resolveEnabledTlsProtocols("TLSv1.1", supported, defaults).toList(),
+        )
+        assertEquals(
+            listOf("TLSv1"),
+            com.example.vpn.OpenVpnTransportRelay.resolveEnabledTlsProtocols("TLSv1", supported, defaults).toList(),
+        )
+        assertEquals(
+            listOf("TLSv1.3"),
+            com.example.vpn.OpenVpnTransportRelay.resolveEnabledTlsProtocols("TLSv1.3", supported, defaults).toList(),
+        )
+
+        assertEquals(
+            "10.0.0.1" to 8080,
+            com.example.vpn.OpenVpnTransportRelay.resolveCustomProxyEndpoint("10.0.0.1:8080", "fallback.net", 80, 443),
+        )
+        assertEquals(
+            "sg.example.com" to 443,
+            com.example.vpn.OpenVpnTransportRelay.resolveCustomProxyEndpoint("[host]:443", "sg.example.com", 80, 80),
+        )
+    }
+
+    @Test
+    fun v2rayTweakMode_detectsV2rayAndSslModesAndMapsVersions() {
+        val v2rayTweak = TweakProfile(
+            id = "twk_v2ray",
+            name = "My VLESS WS",
+            networkTag = "Custom",
+            tunnelType = "V2ray",
+            supportedProtocols = listOf(ProtocolType.V2RAY),
+            setupMode = SetupMode.V2RAY_SNI_OVERRIDE,
+            targetProtocol = ProtocolType.V2RAY,
+            isCustom = true,
+            v2rayUseUri = false,
+            v2rayProtocol = "vless",
+            v2rayUuid = "11111111-2222-3333-4444-555555555555",
+            v2rayNetwork = "Websocket",
+            v2rayTlsEnabled = true,
+            tlsVersion = "TLSv1.3",
+            v2rayAddress = "cdn.example.com",
+            v2rayPort = 443,
+            wsHost = "ws.example.com",
+            wsPath = "/vless",
+            sniHost = "sni.example.com",
+        )
+        assertTrue(v2rayTweak.isV2rayTweak())
+        assertTrue(v2rayTweak.isSslMode())
+        assertEquals("1.3", com.example.data.model.TlsVersionOption.fromString(v2rayTweak.tlsVersion).xrayVersion)
+        assertEquals("1.1", com.example.data.model.TlsVersionOption.fromString("TLSv1.1").xrayVersion)
+        assertEquals(
+            com.example.data.model.V2rayProtocolOption.TROJAN,
+            com.example.data.model.V2rayProtocolOption.fromString("trojan"),
+        )
+
+        val nonTlsV2ray = v2rayTweak.copy(v2rayTlsEnabled = false)
+        assertTrue(nonTlsV2ray.isV2rayTweak())
+        assertFalse(nonTlsV2ray.isSslMode())
+    }
+
+    @Test
+    fun payloadFormatter_expandsSniTokenWhenSniIsHostPlaceholder() {
+        val server = ServerProfile(
+            id = "srv_sni",
+            name = "SSH Node",
+            countryCode = "SG",
+            protocol = ProtocolType.SSH,
+            host = "edge.example.com",
+            port = 443,
+            sslPort = 443,
+        )
+        val tweak = TweakProfile(
+            id = "twk_sni",
+            name = "SSL Payload",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.SSH),
+            setupMode = SetupMode.SSL_PAYLOAD,
+            sniHost = "[host]",
+            tlsVersion = "TLSv1.2",
+            customPayload = "GET wss://[sni]/ HTTP/1.1[crlf]Host: [host][crlf][crlf]",
+        )
+        val rendered = String(PayloadFormatter.formatPayloadSegments(tweak.customPayload, server, tweak).single())
+        assertTrue(rendered.contains("GET wss://edge.example.com/ HTTP/1.1"))
+        assertFalse(rendered.contains("[sni]"))
+    }
 }

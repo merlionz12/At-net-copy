@@ -48,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -75,9 +76,11 @@ import com.example.data.model.ProtocolType
 import com.example.data.model.ServerNeedType
 import com.example.data.model.ServerProfile
 import com.example.data.model.SetupMode
+import com.example.data.model.TlsVersionOption
 import com.example.data.model.TunnelType
 import com.example.data.model.TweakProfile
 import com.example.data.model.V2rayNetworkType
+import com.example.data.model.V2rayProtocolOption
 import com.example.ui.theme.DarkInkPrimary
 import com.example.ui.theme.DarkInkSecondary
 import com.example.ui.theme.EmeraldBright
@@ -521,14 +524,24 @@ fun CustomServerEditorDialog(
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
-                                OutlinedTextField(
-                                    value = sshPortText,
-                                    onValueChange = { sshPortText = it },
-                                    label = { Text("SSH PORT") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = sshPortText,
+                                        onValueChange = { sshPortText = it },
+                                        label = { Text("SSH PORT") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    OutlinedTextField(
+                                        value = sslPortText,
+                                        onValueChange = { sslPortText = it },
+                                        label = { Text("SSL Port") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
 
                             ProtocolType.DNSTT -> {
@@ -548,11 +561,27 @@ fun CustomServerEditorDialog(
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = sshPortText,
+                                        onValueChange = { sshPortText = it },
+                                        label = { Text("SSH PORT") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    OutlinedTextField(
+                                        value = dnsResolver,
+                                        onValueChange = { dnsResolver = it },
+                                        label = { Text("UDP DNS") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                                 OutlinedTextField(
-                                    value = sshPortText,
-                                    onValueChange = { sshPortText = it },
-                                    label = { Text("SSH PORT") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    value = dohUrl,
+                                    onValueChange = { dohUrl = it },
+                                    label = { Text("DoH URL") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -606,10 +635,30 @@ fun CustomServerEditorDialog(
                                         modifier = Modifier.weight(1.4f),
                                     )
                                 }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = upMbps,
+                                        onValueChange = { upMbps = it },
+                                        label = { Text("Up Mbps") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    OutlinedTextField(
+                                        value = downMbps,
+                                        onValueChange = { downMbps = it },
+                                        label = { Text("Down Mbps") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize(),
                                 ) {
                                     Text("Allow Insecure TLS", color = MaterialTheme.colorScheme.onSurface)
                                     Switch(checked = allowInsecure, onCheckedChange = { allowInsecure = it })
@@ -712,9 +761,8 @@ fun CustomServerEditorDialog(
                                     ovpnEndpoint != null && ovpnEndpoint.host.isNotBlank() -> ovpnEndpoint.host
                                     selectedProtocol == ProtocolType.V2RAY && v2rayUri.isNotBlank() ->
                                         runCatching { Uri.parse(v2rayUri.trim()).host.orEmpty() }
-                                            .getOrDefault("xray-node")
-                                            .ifBlank { "xray-node" }
-                                    else -> "custom.node.net"
+                                            .getOrDefault("")
+                                    else -> host.trim()
                                 }
                                 val finalJson = if (selectedProtocol == ProtocolType.V2RAY && v2rayUri.isNotBlank()) {
                                     runCatching { V2RayJsonConverter.convertUriToJson(v2rayUri.trim()) }
@@ -729,7 +777,10 @@ fun CustomServerEditorDialog(
                                         ovpnEndpoint.port
                                     else -> tcpPortText.toIntOrNull() ?: selectedProtocol.defaultPort
                                 }
-                                val udp = udpPortText.toIntOrNull() ?: 53
+                                val udp = when (selectedProtocol) {
+                                    ProtocolType.HYSTERIA2 -> hysteriaPortText.toIntOrNull() ?: 443
+                                    else -> udpPortText.toIntOrNull() ?: 53
+                                }
                                 val ssl = when (selectedProtocol) {
                                     ProtocolType.HYSTERIA2 -> hysteriaPortText.toIntOrNull() ?: 443
                                     else -> sslPortText.toIntOrNull() ?: 443
@@ -808,22 +859,26 @@ fun CustomTweakEditorDialog(
     var serverNeed by remember { mutableStateOf(ServerNeedType.NORMAL) }
     var targetProto by remember { mutableStateOf(ProtocolType.OPENVPN) }
 
-    // Proxy & Payload
+    // Proxy & Payload & SSL
     var proxyPort by remember { mutableStateOf("80") }
     var useDefaultProxy by remember { mutableStateOf(false) }
     var customProxy by remember { mutableStateOf("") }
     var payload by remember { mutableStateOf(DEFAULT_HTTP_WS_PAYLOAD) }
     var sniHost by remember { mutableStateOf("") }
+    var tlsVersion by remember { mutableStateOf(TlsVersionOption.TLS_V1_2) }
 
     // V2ray Tweak
     var v2rayUseUri by remember { mutableStateOf(false) }
     var v2rayUri by remember { mutableStateOf("") }
+    var v2rayProtocol by remember { mutableStateOf(V2rayProtocolOption.VLESS) }
+    var v2rayUuid by remember { mutableStateOf("") }
     var v2rayNetwork by remember { mutableStateOf(V2rayNetworkType.WEBSOCKET) }
     var v2rayTlsEnabled by remember { mutableStateOf(true) }
-    var v2rayAddress by remember { mutableStateOf("[host]") }
+    var v2rayAddress by remember { mutableStateOf("") }
     var v2rayPort by remember { mutableStateOf("443") }
-    var v2rayHost by remember { mutableStateOf("[host]") }
-    var v2raySni by remember { mutableStateOf("[host]") }
+    var v2rayHost by remember { mutableStateOf("") }
+    var v2rayPath by remember { mutableStateOf("/") }
+    var v2raySni by remember { mutableStateOf("") }
 
     // Slow DNS Tweak
     var bugDns by remember { mutableStateOf("") }
@@ -929,7 +984,9 @@ fun CustomTweakEditorDialog(
                             if (tunnelType == TunnelType.V2RAY) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.clickable { v2rayUseUri = !v2rayUseUri },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { v2rayUseUri = !v2rayUseUri },
                                 ) {
                                     Checkbox(
                                         checked = v2rayUseUri,
@@ -964,7 +1021,9 @@ fun CustomTweakEditorDialog(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.clickable { targetProto = ProtocolType.OPENVPN },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { targetProto = ProtocolType.OPENVPN },
                                 ) {
                                     RadioButton(
                                         selected = targetProto == ProtocolType.OPENVPN,
@@ -974,7 +1033,9 @@ fun CustomTweakEditorDialog(
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.clickable { targetProto = ProtocolType.SSH },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { targetProto = ProtocolType.SSH },
                                 ) {
                                     RadioButton(
                                         selected = targetProto == ProtocolType.SSH,
@@ -1002,6 +1063,15 @@ fun CustomTweakEditorDialog(
                             }
 
                             TunnelType.SSL_DIRECT -> {
+                                AtNetDropdownField(
+                                    label = "TLS Version",
+                                    selectedLabel = tlsVersion.displayName,
+                                    options = TlsVersionOption.entries.map { it.displayName to it },
+                                    onSelect = { tlsVersion = it },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("tls_version_spinner"),
+                                )
                                 OutlinedTextField(
                                     value = sniHost,
                                     onValueChange = { sniHost = it },
@@ -1012,6 +1082,15 @@ fun CustomTweakEditorDialog(
                             }
 
                             TunnelType.SSL_PAYLOAD -> {
+                                AtNetDropdownField(
+                                    label = "TLS Version",
+                                    selectedLabel = tlsVersion.displayName,
+                                    options = TlsVersionOption.entries.map { it.displayName to it },
+                                    onSelect = { tlsVersion = it },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("tls_version_spinner"),
+                                )
                                 PayloadBoxWithTokens(
                                     payload = payload,
                                     onPayloadChange = { payload = it },
@@ -1026,6 +1105,15 @@ fun CustomTweakEditorDialog(
                             }
 
                             TunnelType.SSL_PAYLOAD_WS -> {
+                                AtNetDropdownField(
+                                    label = "TLS Version",
+                                    selectedLabel = tlsVersion.displayName,
+                                    options = TlsVersionOption.entries.map { it.displayName to it },
+                                    onSelect = { tlsVersion = it },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("tls_version_spinner"),
+                                )
                                 ProxyPortRow(
                                     proxyPort = proxyPort,
                                     onProxyPortChange = { proxyPort = it },
@@ -1048,7 +1136,7 @@ fun CustomTweakEditorDialog(
                             }
 
                             TunnelType.UDP_HYSTERIA -> {
-                                // Matches screenshot: no additional fields under Server Need
+                                // Configured via UDP Hysteria Server profile
                             }
 
                             TunnelType.V2RAY -> {
@@ -1069,6 +1157,15 @@ fun CustomTweakEditorDialog(
                                         },
                                         modifier = Modifier.fillMaxWidth(),
                                     )
+                                    AtNetDropdownField(
+                                        label = "TLS Version",
+                                        selectedLabel = tlsVersion.displayName,
+                                        options = TlsVersionOption.entries.map { it.displayName to it },
+                                        onSelect = { tlsVersion = it },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("tls_version_spinner"),
+                                    )
                                 } else {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1076,23 +1173,36 @@ fun CustomTweakEditorDialog(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         AtNetDropdownField(
+                                            label = "V2ray Protocol",
+                                            selectedLabel = v2rayProtocol.displayName,
+                                            options = V2rayProtocolOption.entries.map { it.displayName to it },
+                                            onSelect = { v2rayProtocol = it },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        AtNetDropdownField(
                                             label = "V2ray Network",
                                             selectedLabel = v2rayNetwork.displayName,
                                             options = V2rayNetworkType.entries.map { it.displayName to it },
                                             onSelect = { v2rayNetwork = it },
-                                            modifier = Modifier.weight(1f),
+                                            modifier = Modifier.weight(1.2f),
                                         )
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.clickable { v2rayTlsEnabled = !v2rayTlsEnabled },
-                                        ) {
-                                            Checkbox(
-                                                checked = v2rayTlsEnabled,
-                                                onCheckedChange = { v2rayTlsEnabled = it },
-                                            )
-                                            Text("SNI/TLS", fontSize = 13.sp)
-                                        }
                                     }
+
+                                    OutlinedTextField(
+                                        value = v2rayUuid,
+                                        onValueChange = { v2rayUuid = it },
+                                        label = {
+                                            Text(
+                                                if (v2rayProtocol == V2rayProtocolOption.TROJAN) {
+                                                    "Trojan Password"
+                                                } else {
+                                                    "UUID"
+                                                },
+                                            )
+                                        },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
 
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         OutlinedTextField(
@@ -1112,13 +1222,52 @@ fun CustomTweakEditorDialog(
                                         )
                                     }
 
-                                    OutlinedTextField(
-                                        value = v2rayHost,
-                                        onValueChange = { v2rayHost = it },
-                                        label = { Text("Host") },
-                                        singleLine = true,
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = v2rayHost,
+                                            onValueChange = { v2rayHost = it },
+                                            label = { Text("Host") },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1.3f),
+                                        )
+                                        OutlinedTextField(
+                                            value = v2rayPath,
+                                            onValueChange = { v2rayPath = it },
+                                            label = { Text("Path / Service") },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+
+                                    Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                    )
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clickable { v2rayTlsEnabled = !v2rayTlsEnabled },
+                                        ) {
+                                            Checkbox(
+                                                checked = v2rayTlsEnabled,
+                                                onCheckedChange = { v2rayTlsEnabled = it },
+                                            )
+                                            Text("SNI/TLS", fontSize = 13.sp)
+                                        }
+                                        if (v2rayTlsEnabled) {
+                                            AtNetDropdownField(
+                                                label = "TLS Version",
+                                                selectedLabel = tlsVersion.displayName,
+                                                options = TlsVersionOption.entries.map { it.displayName to it },
+                                                onSelect = { tlsVersion = it },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("tls_version_spinner"),
+                                            )
+                                        }
+                                    }
 
                                     if (v2rayTlsEnabled) {
                                         OutlinedTextField(
@@ -1218,13 +1367,16 @@ fun CustomTweakEditorDialog(
                                         remoteProxyHost = if (hasProxy && !useDefaultProxy) customProxy.trim() else "",
                                         remoteProxyPort = if (hasProxy) (proxyPort.toIntOrNull() ?: 80) else 0,
                                         sniHost = finalSni,
-                                        wsPath = "/",
+                                        tlsVersion = tlsVersion.displayName,
+                                        wsPath = if (tunnelType == TunnelType.V2RAY) v2rayPath.trim().ifBlank { "/" } else "/",
                                         wsHost = finalWsHost,
                                         v2rayUseUri = tunnelType == TunnelType.V2RAY && v2rayUseUri,
                                         v2rayUri = if (tunnelType == TunnelType.V2RAY && v2rayUseUri) v2rayUri.trim() else "",
+                                        v2rayProtocol = v2rayProtocol.protocolKey,
+                                        v2rayUuid = v2rayUuid.trim(),
                                         v2rayNetwork = v2rayNetwork.displayName,
                                         v2rayTlsEnabled = v2rayTlsEnabled,
-                                        v2rayAddress = v2rayAddress.trim().ifBlank { "[host]" },
+                                        v2rayAddress = v2rayAddress.trim(),
                                         v2rayPort = v2rayPort.toIntOrNull() ?: 443,
                                         bugDns = if (tunnelType == TunnelType.SLOW_DNS) bugDns.trim() else "",
                                     ),
@@ -1268,6 +1420,7 @@ private fun ProxyPortRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .weight(1f)
+                .minimumInteractiveComponentSize()
                 .clickable { onToggleDefaultProxy(!useDefaultProxy) },
         ) {
             Checkbox(
@@ -1306,7 +1459,7 @@ private fun PayloadBoxWithTokens(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        listOf("[host]", "[port]", "[ua]", "[crlf]", "[split]").forEach { token ->
+        listOf("[host]", "[port]", "[sni]", "[ua]", "[crlf]", "[split]").forEach { token ->
             OutlinedButton(
                 onClick = { onPayloadChange(payload + token) },
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),

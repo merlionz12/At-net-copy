@@ -69,6 +69,9 @@ data class VpnDashboardUiState(
 
     val selectedTweak: TweakProfile?
         get() = tweaks.firstOrNull { it.id == preferences.selectedTweakId } ?: tweaks.firstOrNull()
+
+    val isV2rayMode: Boolean
+        get() = selectedTweak?.isV2rayTweak() == true
 }
 
 class VpnViewModel(application: Application) : AndroidViewModel(application) {
@@ -96,8 +99,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val servers = repository.loadServers()
             val tweaks = repository.loadTweaks()
             val prefs = repository.loadPreferences()
-            val selectedSrv = servers.firstOrNull { it.id == prefs.selectedServerId } ?: servers.first()
-            val selectedTwk = tweaks.firstOrNull { it.id == prefs.selectedTweakId } ?: tweaks.first()
+            val selectedSrv = servers.firstOrNull { it.id == prefs.selectedServerId } ?: servers.firstOrNull()
+            val selectedTwk = tweaks.firstOrNull { it.id == prefs.selectedTweakId } ?: tweaks.firstOrNull()
 
             _uiState.update {
                 it.copy(
@@ -107,14 +110,34 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
-                VpnRuntimeState.updateTelemetry {
-                    it.copy(
-                        activeProtocol = selectedSrv.protocol,
-                        activeServerName = selectedSrv.name,
-                        activeTweakName = selectedTwk.name,
-                    )
-                }
+                syncDisconnectedTelemetry(selectedSrv, selectedTwk)
             }
+        }
+    }
+
+    private fun syncDisconnectedTelemetry(
+        selectedSrv: ServerProfile?,
+        selectedTwk: TweakProfile?,
+    ) {
+        val isV2ray = selectedTwk?.isV2rayTweak() == true
+        val activeProto = when {
+            isV2ray -> ProtocolType.V2RAY
+            selectedSrv != null -> selectedSrv.protocol
+            selectedTwk?.targetProtocol != null -> selectedTwk.targetProtocol
+            else -> ProtocolType.OPENVPN
+        }
+        val activeSrvName = when {
+            isV2ray -> selectedTwk?.name.orEmpty().ifBlank { "V2Ray Config" }
+            selectedSrv != null -> selectedSrv.name
+            else -> "No Server Selected"
+        }
+        val activeTwkName = selectedTwk?.name ?: "No Tweak Selected"
+        VpnRuntimeState.updateTelemetry {
+            it.copy(
+                activeProtocol = activeProto,
+                activeServerName = activeSrvName,
+                activeTweakName = activeTwkName,
+            )
         }
     }
 
@@ -146,12 +169,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             repository.savePreferences(updated)
             _uiState.update { it.copy(preferences = updated) }
             if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
-                VpnRuntimeState.updateTelemetry {
-                    it.copy(
-                        activeProtocol = server.protocol,
-                        activeServerName = server.name,
-                    )
-                }
+                syncDisconnectedTelemetry(server, _uiState.value.selectedTweak)
             }
         }
     }
@@ -162,9 +180,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             repository.savePreferences(updated)
             _uiState.update { it.copy(preferences = updated) }
             if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
-                VpnRuntimeState.updateTelemetry {
-                    it.copy(activeTweakName = tweak.name)
-                }
+                syncDisconnectedTelemetry(_uiState.value.selectedServer, tweak)
             }
         }
     }
@@ -182,12 +198,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
-                VpnRuntimeState.updateTelemetry {
-                    it.copy(
-                        activeProtocol = server.protocol,
-                        activeServerName = server.name,
-                    )
-                }
+                syncDisconnectedTelemetry(server, _uiState.value.selectedTweak)
             }
         }
     }
@@ -196,13 +207,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val list = repository.deleteServer(serverId)
             val fallbackId = if (_uiState.value.preferences.selectedServerId == serverId) {
-                ConfigRepository.AUTO_SERVER_ID
+                list.firstOrNull()?.id.orEmpty()
             } else {
                 _uiState.value.preferences.selectedServerId
             }
             val prefs = _uiState.value.preferences.copy(selectedServerId = fallbackId)
             repository.savePreferences(prefs)
             _uiState.update { it.copy(servers = list, preferences = prefs) }
+            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                val nextSrv = list.firstOrNull { it.id == fallbackId } ?: list.firstOrNull()
+                syncDisconnectedTelemetry(nextSrv, _uiState.value.selectedTweak)
+            }
         }
     }
 
@@ -218,6 +233,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     bannerMessage = "Saved tweak '${tweak.name}'",
                 )
             }
+            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                syncDisconnectedTelemetry(_uiState.value.selectedServer, tweak)
+            }
         }
     }
 
@@ -225,13 +243,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val list = repository.deleteTweak(tweakId)
             val fallbackId = if (_uiState.value.preferences.selectedTweakId == tweakId) {
-                ConfigRepository.DEFAULT_TWEAK_ID
+                list.firstOrNull()?.id.orEmpty()
             } else {
                 _uiState.value.preferences.selectedTweakId
             }
             val prefs = _uiState.value.preferences.copy(selectedTweakId = fallbackId)
             repository.savePreferences(prefs)
             _uiState.update { it.copy(tweaks = list, preferences = prefs) }
+            if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                val nextTwk = list.firstOrNull { it.id == fallbackId } ?: list.firstOrNull()
+                syncDisconnectedTelemetry(_uiState.value.selectedServer, nextTwk)
+            }
         }
     }
 
@@ -484,9 +506,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     serverLatenciesMs = emptyMap(),
                     ipHunter = IpHunterSnapshot(),
                     reachability = null,
-                    bannerMessage = "App data cleared & defaults restored",
+                    bannerMessage = "App data cleared",
                 )
             }
+            syncDisconnectedTelemetry(null, null)
         }
     }
 

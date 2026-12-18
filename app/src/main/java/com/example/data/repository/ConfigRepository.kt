@@ -1,11 +1,12 @@
 package com.example.data.repository
 
 import android.content.Context
-import com.example.data.converter.V2RayJsonConverter
 import com.example.data.model.ProtocolType
 import com.example.data.model.ServerProfile
 import com.example.data.model.SetupMode
+import com.example.data.model.TlsVersionOption
 import com.example.data.model.TweakProfile
+import com.example.data.model.V2rayProtocolOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -19,8 +20,8 @@ enum class V2rayRoutingMode(val displayName: String) {
 }
 
 data class AppPreferences(
-    val selectedServerId: String = ConfigRepository.AUTO_SERVER_ID,
-    val selectedTweakId: String = ConfigRepository.DEFAULT_TWEAK_ID,
+    val selectedServerId: String = "",
+    val selectedTweakId: String = "",
     val configVersion: String = "6.20",
     val remainingMillis: Long = 3_600_000L, // 01:00:00 default matching UI
     val customDnsPrimary: String = "1.1.1.1",
@@ -49,11 +50,11 @@ class ConfigRepository(private val context: Context) {
         } else {
             null
         }
-        val normalized = normalizeServerList(loaded ?: defaultServers())
-        if (!serversFile.exists()) {
-            saveServersInternal(normalized)
+        val customOnly = normalizeServerList(loaded.orEmpty().filter { it.isCustom && !it.isAutoSelect })
+        if (!serversFile.exists() || (loaded != null && customOnly.size != loaded.size)) {
+            saveServersInternal(customOnly)
         }
-        normalized
+        customOnly
     }
 
     suspend fun saveServers(servers: List<ServerProfile>): List<ServerProfile> =
@@ -66,18 +67,19 @@ class ConfigRepository(private val context: Context) {
     suspend fun upsertServer(server: ServerProfile): List<ServerProfile> =
         withContext(Dispatchers.IO) {
             val current = loadServers().toMutableList()
-            val idx = current.indexOfFirst { it.id == server.id }
+            val customServer = server.copy(isCustom = true, isAutoSelect = false)
+            val idx = current.indexOfFirst { it.id == customServer.id }
             if (idx >= 0) {
-                current[idx] = server
+                current[idx] = customServer
             } else {
-                current.add(server)
+                current.add(customServer)
             }
             saveServers(current)
         }
 
     suspend fun deleteServer(serverId: String): List<ServerProfile> =
         withContext(Dispatchers.IO) {
-            val current = loadServers().filterNot { it.id == serverId && !it.isAutoSelect }
+            val current = loadServers().filterNot { it.id == serverId }
             saveServers(current)
         }
 
@@ -87,11 +89,11 @@ class ConfigRepository(private val context: Context) {
         } else {
             null
         }
-        val list = if (loaded.isNullOrEmpty()) defaultTweaks() else loaded
-        if (!tweaksFile.exists()) {
-            saveTweaksInternal(list)
+        val customOnly = loaded.orEmpty().filter { it.isCustom }
+        if (!tweaksFile.exists() || (loaded != null && customOnly.size != loaded.size)) {
+            saveTweaksInternal(customOnly)
         }
-        list
+        customOnly
     }
 
     suspend fun saveTweaks(tweaks: List<TweakProfile>): List<TweakProfile> =
@@ -103,30 +105,29 @@ class ConfigRepository(private val context: Context) {
     suspend fun upsertTweak(tweak: TweakProfile): List<TweakProfile> =
         withContext(Dispatchers.IO) {
             val current = loadTweaks().toMutableList()
-            val idx = current.indexOfFirst { it.id == tweak.id }
+            val customTweak = tweak.copy(isCustom = true)
+            val idx = current.indexOfFirst { it.id == customTweak.id }
             if (idx >= 0) {
-                current[idx] = tweak
+                current[idx] = customTweak
             } else {
-                current.add(tweak)
+                current.add(customTweak)
             }
             saveTweaks(current)
         }
 
     suspend fun deleteTweak(tweakId: String): List<TweakProfile> =
         withContext(Dispatchers.IO) {
-            val current = loadTweaks().filterNot { it.id == tweakId && it.id == DEFAULT_TWEAK_ID }
+            val current = loadTweaks().filterNot { it.id == tweakId }
             saveTweaks(current)
         }
 
     suspend fun resetBuiltInDefaultsPreserveCustom(): Pair<List<ServerProfile>, List<TweakProfile>> =
         withContext(Dispatchers.IO) {
-            val customServers = loadServers().filter { it.isCustom && !it.isAutoSelect }
+            val customServers = normalizeServerList(loadServers().filter { it.isCustom && !it.isAutoSelect })
             val customTweaks = loadTweaks().filter { it.isCustom }
-            val mergedServers = normalizeServerList(defaultServers() + customServers)
-            val mergedTweaks = defaultTweaks() + customTweaks
-            saveServersInternal(mergedServers)
-            saveTweaksInternal(mergedTweaks)
-            mergedServers to mergedTweaks
+            saveServersInternal(customServers)
+            saveTweaksInternal(customTweaks)
+            customServers to customTweaks
         }
 
     suspend fun loadPreferences(): AppPreferences = withContext(Dispatchers.IO) {
@@ -144,8 +145,8 @@ class ConfigRepository(private val context: Context) {
                 V2rayRoutingMode.valueOf(obj.optString("v2rayRoutingMode", V2rayRoutingMode.BYPASS_LAN.name))
             }.getOrDefault(V2rayRoutingMode.BYPASS_LAN)
             AppPreferences(
-                selectedServerId = obj.optString("selectedServerId", AUTO_SERVER_ID),
-                selectedTweakId = obj.optString("selectedTweakId", DEFAULT_TWEAK_ID),
+                selectedServerId = obj.optString("selectedServerId", ""),
+                selectedTweakId = obj.optString("selectedTweakId", ""),
                 configVersion = obj.optString("configVersion", "6.20"),
                 remainingMillis = obj.optLong("remainingMillis", 3_600_000L),
                 customDnsPrimary = obj.optString("customDnsPrimary", "1.1.1.1"),
@@ -200,7 +201,7 @@ class ConfigRepository(private val context: Context) {
                 File(context.filesDir, "hev_tproxy.yml"),
             ).forEach { runCatching { if (it.exists()) it.delete() } }
 
-            val defaultSrv = normalizeServerList(defaultServers())
+            val defaultSrv = defaultServers()
             val defaultTwk = defaultTweaks()
             val defaultPrefs = AppPreferences()
             saveServersInternal(defaultSrv)
@@ -209,16 +210,8 @@ class ConfigRepository(private val context: Context) {
             Triple(defaultSrv, defaultTwk, defaultPrefs)
         }
 
-    private fun normalizeServerList(input: List<ServerProfile>): List<ServerProfile> {
-        val existingAuto = input.firstOrNull { it.isAutoSelect || it.id == AUTO_SERVER_ID }
-        val autoItem = (existingAuto ?: defaultAutoServer()).copy(
-            id = AUTO_SERVER_ID,
-            name = AUTO_SERVER_NAME,
-            isAutoSelect = true,
-        )
-        val others = input.filterNot { it.isAutoSelect || it.id == AUTO_SERVER_ID }
-        return listOf(autoItem) + others
-    }
+    private fun normalizeServerList(input: List<ServerProfile>): List<ServerProfile> =
+        input.filterNot { it.isAutoSelect }
 
     private fun saveServersInternal(servers: List<ServerProfile>) {
         val array = JSONArray()
@@ -322,10 +315,13 @@ class ConfigRepository(private val context: Context) {
             .put("remoteProxyHost", t.remoteProxyHost)
             .put("remoteProxyPort", t.remoteProxyPort)
             .put("sniHost", t.sniHost)
+            .put("tlsVersion", t.tlsVersion)
             .put("wsPath", t.wsPath)
             .put("wsHost", t.wsHost)
             .put("v2rayUseUri", t.v2rayUseUri)
             .put("v2rayUri", t.v2rayUri)
+            .put("v2rayProtocol", t.v2rayProtocol)
+            .put("v2rayUuid", t.v2rayUuid)
             .put("v2rayNetwork", t.v2rayNetwork)
             .put("v2rayTlsEnabled", t.v2rayTlsEnabled)
             .put("v2rayAddress", t.v2rayAddress)
@@ -366,10 +362,15 @@ class ConfigRepository(private val context: Context) {
                 remoteProxyHost = o.optString("remoteProxyHost"),
                 remoteProxyPort = o.optInt("remoteProxyPort", 80),
                 sniHost = o.optString("sniHost"),
+                tlsVersion = o.optString("tlsVersion", TlsVersionOption.TLS_V1_2.displayName)
+                    .ifBlank { TlsVersionOption.TLS_V1_2.displayName },
                 wsPath = o.optString("wsPath", "/"),
                 wsHost = o.optString("wsHost"),
                 v2rayUseUri = o.optBoolean("v2rayUseUri", false),
                 v2rayUri = o.optString("v2rayUri"),
+                v2rayProtocol = o.optString("v2rayProtocol", V2rayProtocolOption.VLESS.protocolKey)
+                    .ifBlank { V2rayProtocolOption.VLESS.protocolKey },
+                v2rayUuid = o.optString("v2rayUuid"),
                 v2rayNetwork = o.optString("v2rayNetwork", "Websocket"),
                 v2rayTlsEnabled = o.optBoolean("v2rayTlsEnabled", true),
                 v2rayAddress = o.optString("v2rayAddress", "[host]"),
@@ -380,221 +381,7 @@ class ConfigRepository(private val context: Context) {
         return list
     }
 
-    private fun defaultAutoServer(): ServerProfile = ServerProfile(
-        id = AUTO_SERVER_ID,
-        name = AUTO_SERVER_NAME,
-        countryCode = "UN",
-        isAutoSelect = true,
-        isCustom = false,
-        protocol = ProtocolType.HYSTERIA2,
-        host = "sg1.atnet-node.net",
-        port = 443,
-        portHoppingRange = "20000-50000",
-        upMbps = 50,
-        downMbps = 100,
-        allowInsecure = true,
-    )
+    fun defaultServers(): List<ServerProfile> = emptyList()
 
-    private fun defaultServers(): List<ServerProfile> {
-        val sampleVlessUri =
-            "vless://11111111-2222-3333-4444-555555555555@sg-v2.atnet-node.net:443?encryption=none&security=tls&type=ws&host=cdn.atnet-node.net&path=%2Fws#SG-VLESS"
-        val sampleV2rayJson = runCatching {
-            V2RayJsonConverter.convertUriToJson(sampleVlessUri)
-        }.getOrDefault("")
-
-        return listOf(
-            defaultAutoServer(),
-            ServerProfile(
-                id = "srv_sg_hy2",
-                name = "Singapore 01 — UDP Hysteria 2",
-                countryCode = "SG",
-                protocol = ProtocolType.HYSTERIA2,
-                host = "sg1.atnet-node.net",
-                port = 443,
-                password = "atnet-hy2-token",
-                portHoppingRange = "20000-50000",
-                obfsPassword = "atnet-salamander-obfs",
-                upMbps = 50,
-                downMbps = 150,
-                allowInsecure = true,
-            ),
-            ServerProfile(
-                id = "srv_jp_ssh",
-                name = "Japan Tokyo — SSH + WebSocket",
-                countryCode = "JP",
-                protocol = ProtocolType.SSH,
-                host = "jp1.atnet-node.net",
-                port = 443,
-                username = "atnet_user",
-                password = "atnet_password",
-            ),
-            ServerProfile(
-                id = "srv_sg_v2ray",
-                name = "Singapore 02 — V2Ray / Xray VLESS",
-                countryCode = "SG",
-                protocol = ProtocolType.V2RAY,
-                host = "sg-v2.atnet-node.net",
-                port = 443,
-                v2rayRawUri = sampleVlessUri,
-                v2rayFullJson = sampleV2rayJson,
-            ),
-            ServerProfile(
-                id = "srv_us_ovpn",
-                name = "USA New York — OpenVPN TCP/UDP",
-                countryCode = "US",
-                protocol = ProtocolType.OPENVPN,
-                host = "us1.atnet-node.net",
-                port = 1194,
-                username = "atnet_ovpn",
-                password = "atnet_ovpn_pass",
-                ovpnRawContent = """
-                    client
-                    dev tun
-                    proto udp
-                    remote us1.atnet-node.net 1194
-                    resolv-retry infinite
-                    nobind
-                    persist-key
-                    persist-tun
-                    cipher AES-256-GCM
-                    verb 3
-                """.trimIndent(),
-            ),
-            ServerProfile(
-                id = "srv_sg_ovpn_ca",
-                name = "Singapore 03 — OpenVPN TCP 1194",
-                countryCode = "SG",
-                protocol = ProtocolType.OPENVPN,
-                serverType = "WS Server",
-                host = "sg-ovpn.atnet-node.net",
-                port = 1194,
-                tcpPort = 1194,
-                udpPort = 53,
-                sslPort = 443,
-                username = "atnet_ovpn",
-                password = "atnet_ovpn_pass",
-                ovpnRawContent = """
-                    client
-                    dev tun
-                    proto tcp
-                    remote ServerIP 1194
-                    cipher none
-                    auth none
-                    auth-user-pass
-                    ping-timer-rem
-                    redirect-gateway def1
-                    setenv CLIENT_CERT 0
-                    verb 3
-                    <ca>
-                    -----BEGIN CERTIFICATE-----
-                    MIICMTCCAZqgAwIBAgIUAaQBApMS2dYBqYPcA3Pa7cjjw7cwDQYJKoZIhvcNAQEL
-                    BQAwDzENMAsGA1UEAwwES29iWjAeFw0yMDA3MjIyMjIzMzNaFw0zMDA3MjAyMjIz
-                    MzNaMA8xDTALBgNVBAMMBEtvYlowgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGB
-                    AMF46UVi2O5pZpddOPyzU2EyIrr8NrpXqs8BlYhUjxOcCrkMjFu2G9hk7QIZ4qO0
-                    GWVZpPhYk5qWk+LxCsryrSoe0a5HaqIye8BFJmXV0k+O/3e6k06UGNii3gxBWQpF
-                    7r/2CyQLus9OSpQPYszByBvtkwiBAo/V98jdpm+EVu6tAgMBAAGjgYkwgYYwHQYD
-                    VR0OBBYEFGRJMm/+ZmLxV027kahdvSY+UaTSMEoGA1UdIwRDMEGAFGRJMm/+ZmLx
-                    V027kahdvSY+UaTSoROkETAPMQ0wCwYDVQQDDARLb2JaghQBpAECkxLZ1gGpg9wD
-                    c9rtyOPDtzAMBgNVHRMEBTADAQH/MAsGA1UdDwQEAwIBBjANBgkqhkiG9w0BAQsF
-                    AAOBgQC0f8wb5hyEOEEX64l8QCNpyd/WLjoeE5bE+xnIcKE+XpEoDRZwugLoyQdc
-                    HKa3aRHNqKpR7H696XJReo4+pocDeyj7rATbO5dZmSMNmMzbsjQeXux0XjwmZIHu
-                    eDKMefDi0ZfiZmnU2njmTncyZKxv18Ikjws0Myc8PtAxy2qdcA==
-                    -----END CERTIFICATE-----
-                    </ca>
-                """.trimIndent(),
-            ),
-            ServerProfile(
-                id = "srv_ph_dnstt",
-                name = "Philippines — DNSTT SlowDNS",
-                countryCode = "PH",
-                protocol = ProtocolType.DNSTT,
-                host = "ph-dns.atnet-node.net",
-                port = 53,
-                username = "atnet_dnstt",
-                password = "atnet_dnstt_pass",
-                dnsResolver = "8.8.8.8",
-                dohUrl = "https://dns.google/dns-query",
-                nameserverDomain = "ns1.atnet-node.net",
-                publicKey = "0000000000000000000000000000000000000000000000000000000000000000",
-            ),
-        )
-    }
-
-    private fun defaultTweaks(): List<TweakProfile> = listOf(
-        TweakProfile(
-            id = DEFAULT_TWEAK_ID,
-            name = "Wifi & Mobile DATA",
-            networkTag = "Universal",
-            supportedProtocols = ProtocolType.entries,
-            setupMode = SetupMode.DIRECT,
-        ),
-        TweakProfile(
-            id = "twk_globe_ws",
-            name = "Globe/TM — WS HTTP Payload",
-            networkTag = "Globe/TM",
-            supportedProtocols = listOf(ProtocolType.SSH, ProtocolType.OPENVPN, ProtocolType.V2RAY),
-            setupMode = SetupMode.HTTP_PAYLOAD,
-            customPayload = "GET / HTTP/1.1[crlf]Host: [sni][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]",
-            remoteProxyHost = "",
-            remoteProxyPort = 80,
-            sniHost = "m.globe.com.ph",
-            wsPath = "/",
-            wsHost = "m.globe.com.ph",
-        ),
-        TweakProfile(
-            id = "twk_smart_sni",
-            name = "Smart/TNT — SSL/TLS SNI Tunnel",
-            networkTag = "Smart/TNT",
-            supportedProtocols = listOf(ProtocolType.SSH, ProtocolType.V2RAY, ProtocolType.OPENVPN),
-            setupMode = SetupMode.SSL_SNI,
-            sniHost = "v.whatsapp.net",
-        ),
-        TweakProfile(
-            id = "twk_dito_ssl_payload",
-            name = "DITO — SSL + Split Payload",
-            networkTag = "DITO",
-            supportedProtocols = listOf(ProtocolType.SSH, ProtocolType.OPENVPN, ProtocolType.V2RAY),
-            setupMode = SetupMode.SSL_PAYLOAD,
-            customPayload = "CONNECT [host_port] [protocol][crlf][split]GET http://dito.ph/ HTTP/1.1[crlf]Host: dito.ph[crlf]Connection: Keep-Alive[crlf][crlf]",
-            sniHost = "dito.ph",
-            wsHost = "dito.ph",
-        ),
-        TweakProfile(
-            id = "twk_dnstt_udp",
-            name = "All Networks — DNSTT UDP 53",
-            networkTag = "Universal",
-            supportedProtocols = listOf(ProtocolType.DNSTT),
-            setupMode = SetupMode.DNSTT_UDP,
-        ),
-        TweakProfile(
-            id = "twk_dnstt_doh",
-            name = "All Networks — DNSTT DoH Tunnel",
-            networkTag = "Universal",
-            supportedProtocols = listOf(ProtocolType.DNSTT),
-            setupMode = SetupMode.DNSTT_DOH,
-        ),
-        TweakProfile(
-            id = "twk_hy2_obfs",
-            name = "UDP Hysteria 2 — Salamander Obfs",
-            networkTag = "Universal",
-            supportedProtocols = listOf(ProtocolType.HYSTERIA2),
-            setupMode = SetupMode.HYSTERIA_OBFS,
-        ),
-        TweakProfile(
-            id = "twk_v2ray_sni",
-            name = "V2Ray / Xray — Bug Host SNI Override",
-            networkTag = "Universal",
-            supportedProtocols = listOf(ProtocolType.V2RAY),
-            setupMode = SetupMode.V2RAY_SNI_OVERRIDE,
-            sniHost = "cdn.cloudflare.net",
-            wsHost = "cdn.cloudflare.net",
-            wsPath = "/ws",
-        ),
-    )
-
-    companion object {
-        const val AUTO_SERVER_ID = "auto_select_best"
-        const val AUTO_SERVER_NAME = "⚡ Auto Select Best Server"
-        const val DEFAULT_TWEAK_ID = "twk_universal_wifi_data"
-    }
+    fun defaultTweaks(): List<TweakProfile> = emptyList()
 }

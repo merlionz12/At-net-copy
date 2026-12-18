@@ -465,20 +465,30 @@ object OpenVpnConfigNormalizer {
             .takeIf { it.isNotBlank() && it.lowercase() !in PLACEHOLDER_HOSTS }
             ?: embeddedRemote?.host.orEmpty().ifBlank { server.host.trim() }
 
+        val effectiveProto = when {
+            usesRelay || isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD -> "tcp-client"
+            forcedProto == "tcp" -> "tcp-client"
+            forcedProto == "udp" -> "udp"
+            else -> embeddedRemote?.proto ?: "udp"
+        }
         val effectivePort = when {
             isSsl && server.sslPort > 0 -> server.sslPort
+            effectiveProto.startsWith("udp", ignoreCase = true) && !usesRelay -> {
+                when {
+                    embeddedRemote?.port != null && (server.udpPort == 53 || server.udpPort <= 0) -> embeddedRemote.port
+                    server.udpPort > 0 && server.udpPort != 53 -> server.udpPort
+                    embeddedRemote?.port != null -> embeddedRemote.port
+                    server.udpPort > 0 -> server.udpPort
+                    server.port > 0 -> server.port
+                    else -> 1194
+                }
+            }
             embeddedRemote?.port != null && server.tcpPort == 110 -> embeddedRemote.port
             server.tcpPort > 0 && server.tcpPort != 110 -> server.tcpPort
             embeddedRemote?.port != null -> embeddedRemote.port
             server.tcpPort > 0 -> server.tcpPort
             server.port > 0 -> server.port
             else -> 1194
-        }
-        val effectiveProto = when {
-            usesRelay || isSsl || tweak.setupMode == SetupMode.HTTP_PAYLOAD -> "tcp-client"
-            forcedProto == "tcp" -> "tcp-client"
-            forcedProto == "udp" -> "udp"
-            else -> embeddedRemote?.proto ?: "udp"
         }
 
         val resultLines = mutableListOf<String>()

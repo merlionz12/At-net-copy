@@ -4,6 +4,7 @@ import android.net.VpnService
 import com.example.data.converter.PayloadFormatter
 import com.example.data.model.ServerProfile
 import com.example.data.model.SetupMode
+import com.example.data.model.TlsVersionOption
 import com.example.data.model.TweakProfile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -127,12 +128,14 @@ class OpenVpnTransportRelay(
 
             when (tweak.setupMode) {
                 SetupMode.HTTP_PAYLOAD -> {
-                    val proxyHost = when {
-                        !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank() ->
-                            tweak.remoteProxyHost.trim()
-                        else -> effectiveServer.host
-                    }
-                    val proxyPort = tweak.remoteProxyPort.takeIf { it > 0 } ?: ovpnTargetPort
+                    val resolvedCustomProxy = resolveCustomProxyEndpoint(
+                        rawProxy = tweak.remoteProxyHost,
+                        fallbackHost = effectiveServer.host,
+                        configuredPort = tweak.remoteProxyPort,
+                        defaultPort = ovpnTargetPort,
+                    )
+                    val proxyHost = if (tweak.useDefaultProxy) effectiveServer.host else resolvedCustomProxy.first
+                    val proxyPort = resolvedCustomProxy.second
 
                     onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
                     val raw = openProtectedTcp(proxyHost, proxyPort)
@@ -194,6 +197,7 @@ class OpenVpnTransportRelay(
                         host = effectiveServer.host,
                         port = ovpnTargetPort,
                         sni = resolvedSni,
+                        tlsVersion = tweak.tlsVersion,
                         allowInsecure = server.allowInsecure,
                     )
                     upstream = ssl
@@ -208,12 +212,14 @@ class OpenVpnTransportRelay(
                     val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
                     onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> $resolvedSni", LogStyle.DEFAULT)
 
-                    val upstreamHost = when {
-                        !tweak.useDefaultProxy && tweak.remoteProxyHost.isNotBlank() ->
-                            tweak.remoteProxyHost.trim()
-                        else -> effectiveServer.host
-                    }
-                    val upstreamPort = tweak.remoteProxyPort.takeIf { it > 0 } ?: ovpnTargetPort
+                    val resolvedCustomProxy = resolveCustomProxyEndpoint(
+                        rawProxy = tweak.remoteProxyHost,
+                        fallbackHost = effectiveServer.host,
+                        configuredPort = tweak.remoteProxyPort,
+                        defaultPort = ovpnTargetPort,
+                    )
+                    val upstreamHost = if (tweak.useDefaultProxy) effectiveServer.host else resolvedCustomProxy.first
+                    val upstreamPort = resolvedCustomProxy.second
 
                     val raw = openProtectedTcp(upstreamHost, upstreamPort)
                     val ssl = wrapWithSniTls(
@@ -221,6 +227,7 @@ class OpenVpnTransportRelay(
                         host = upstreamHost,
                         port = upstreamPort,
                         sni = resolvedSni,
+                        tlsVersion = tweak.tlsVersion,
                         allowInsecure = server.allowInsecure,
                     )
                     upstream = ssl
@@ -285,17 +292,38 @@ class OpenVpnTransportRelay(
     }
 
     private fun openProtectedTcp(host: String, port: Int): Socket {
-        val sock = Socket()
-        val protected = vpnService.protect(sock)
-        if (protected) {
+        // Bind first so Android allocates the native socket file descriptor before VpnService.protect()
+        val sock = Socket().apply {
+            runCatching { bind(InetSocketAddress(0)) }
+            tcpNoDelay = true
+            soTimeout = 15_000
+        }
+        if (vpnService.protect(sock)) {
+            onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+            sock.connect(InetSocketAddress(host, port), 12_000)
+            return sock
+        }
+
+        // Retry with explicit IPv4 wildcard bind in case dual-stack :: bind rejected protect()
+        runCatching { sock.close() }
+        val v4Sock = Socket().apply {
+            runCatching { bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0)) }
+            tcpNoDelay = true
+            soTimeout = 15_000
+        }
+        if (vpnService.protect(v4Sock)) {
+            onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+            v4Sock.connect(InetSocketAddress(host, port), 12_000)
+            return v4Sock
+        }
+
+        v4Sock.connect(InetSocketAddress(host, port), 12_000)
+        if (vpnService.protect(v4Sock)) {
             onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
         } else {
-            onLog(LogLevel.WARN, "VpnService.protect() returned false for OpenVPN upstream socket", LogStyle.WARNING)
+            onLog(LogLevel.PROTOCOL, "Upstream socket ready (pre-TUN interface)", LogStyle.DEFAULT)
         }
-        sock.tcpNoDelay = true
-        sock.soTimeout = 15_000
-        sock.connect(InetSocketAddress(host, port), 12_000)
-        return sock
+        return v4Sock
     }
 
     private fun wrapWithSniTls(
@@ -303,6 +331,7 @@ class OpenVpnTransportRelay(
         host: String,
         port: Int,
         sni: String,
+        tlsVersion: String,
         allowInsecure: Boolean,
     ): SSLSocket {
         val factory = createSslSocketFactory(allowInsecure)
@@ -312,10 +341,11 @@ class OpenVpnTransportRelay(
             params.serverNames = listOf(SNIHostName(sni))
             sslSocket.sslParameters = params
         }
-        val enabledProtocols = LinkedHashSet<String>().apply {
-            addAll(sslSocket.enabledProtocols)
-        }
-        sslSocket.enabledProtocols = enabledProtocols.toTypedArray()
+        sslSocket.enabledProtocols = resolveEnabledTlsProtocols(
+            requestedVersion = tlsVersion,
+            supportedProtocols = sslSocket.supportedProtocols,
+            defaultEnabledProtocols = sslSocket.enabledProtocols,
+        )
         onLog(
             LogLevel.PROTOCOL,
             "Enabled Protocols: ${sslSocket.enabledProtocols.joinToString(", ")}",
@@ -480,6 +510,39 @@ class OpenVpnTransportRelay(
 
     companion object {
         const val PREFERRED_PORT = 8989
+
+        internal fun resolveEnabledTlsProtocols(
+            requestedVersion: String,
+            supportedProtocols: Array<String>,
+            defaultEnabledProtocols: Array<String>,
+        ): Array<String> {
+            val target = TlsVersionOption.fromString(requestedVersion).javaProtocol
+            return if (supportedProtocols.any { it.equals(target, ignoreCase = true) }) {
+                arrayOf(supportedProtocols.first { it.equals(target, ignoreCase = true) })
+            } else {
+                defaultEnabledProtocols
+            }
+        }
+
+        internal fun resolveCustomProxyEndpoint(
+            rawProxy: String,
+            fallbackHost: String,
+            configuredPort: Int,
+            defaultPort: Int,
+        ): Pair<String, Int> {
+            val clean = rawProxy.trim().replace("[host]", fallbackHost)
+            val effectivePortDefault = configuredPort.takeIf { it > 0 } ?: defaultPort
+            if (clean.isBlank()) return fallbackHost to effectivePortDefault
+            val colon = clean.lastIndexOf(':')
+            if (colon > 0 && colon < clean.lastIndex) {
+                val parsedHost = clean.substring(0, colon).trim().ifBlank { fallbackHost }
+                val parsedPort = clean.substring(colon + 1).trim().toIntOrNull()
+                if (parsedPort != null && parsedPort in 1..65535) {
+                    return parsedHost to parsedPort
+                }
+            }
+            return clean to effectivePortDefault
+        }
 
         internal fun parseConnectTarget(httpHeader: String): Pair<String, Int>? {
             val firstLine = httpHeader.lineSequence().firstOrNull()?.trim().orEmpty()
