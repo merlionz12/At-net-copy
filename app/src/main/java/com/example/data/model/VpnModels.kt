@@ -168,4 +168,11 @@ data class TweakProfile(
             setupMode == SetupMode.SSL_PAYLOAD ||
             tunnelType.contains("SSL", ignoreCase = true) ||
             (isV2rayTweak() && v2rayTlsEnabled)
+
+    fun compatibleProtocols(): Set<ProtocolType> {
+        if (isV2rayTweak()) return setOf(ProtocolType.V2RAY)
+        targetProtocol?.let { return setOf(it) }
+        if (supportedProtocols.isNotEmpty()) return supportedProtocols.toSet()
+        return ProtocolType.entries.toSet()
+    }
 }

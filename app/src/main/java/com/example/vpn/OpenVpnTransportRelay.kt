@@ -22,8 +22,7 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
@@ -44,16 +43,19 @@ import javax.net.ssl.X509TrustManager
  *    performs TLS SNI handshake with Enabled Protocols & Cipher Suite logging, replies
  *    `HTTP/1.0 200 Connection Established`, and relays raw OpenVPN traffic over TLS.
  *  - SetupMode.SSL_PAYLOAD: performs TLS SNI handshake, injects custom payload over TLS,
- *    reads HTTP 101/200 upgrade header, replies `HTTP/1.0 200 Connection Established`, and relays.
+ *    handles HTTP 100/101/200 upgrade headers or raw TLS+payload streams, replies
+ *    `HTTP/1.0 200 Connection Established`, and relays.
  */
 class OpenVpnTransportRelay(
     private val vpnService: VpnService,
     private val scope: CoroutineScope,
     private val onLog: (LogLevel, String, LogStyle) -> Unit,
+    private val onFatalMismatch: (String) -> Unit = {},
 ) {
     private val stopped = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+    private val resolvedAddressCache = ConcurrentHashMap<String, InetAddress>()
 
     val localPort: Int
         get() = serverSocket?.localPort ?: 0
@@ -61,6 +63,19 @@ class OpenVpnTransportRelay(
     fun start(server: ServerProfile, tweak: TweakProfile): Int {
         stop()
         stopped.set(false)
+        resolvedAddressCache.clear()
+
+        // Pre-resolve target hosts before TUN opens so reconnects never hit a DNS-over-TUN loop
+        scope.launch(Dispatchers.IO) {
+            listOf(server.host.trim(), tweak.remoteProxyHost.trim().substringBefore(':'))
+                .filter { it.isNotBlank() && !it.startsWith("[") }
+                .distinct()
+                .forEach { host ->
+                    runCatching { InetAddress.getByName(host) }.getOrNull()?.let { addr ->
+                        resolvedAddressCache[host] = addr
+                    }
+                }
+        }
 
         val localhost = InetAddress.getByName("127.0.0.1")
         val bound = runCatching {
@@ -94,6 +109,7 @@ class OpenVpnTransportRelay(
         tweak: TweakProfile,
     ) {
         var upstream: Socket? = null
+        var inspectedRemotePort = server.port
         try {
             client.tcpNoDelay = true
             client.keepAlive = true
@@ -101,7 +117,7 @@ class OpenVpnTransportRelay(
             val clientIn = client.getInputStream()
             val clientOut = client.getOutputStream()
 
-            val connectRequest = readHttpHeaderBlock(clientIn, maxBytes = 16 * 1024)
+            val connectRequest = readHttpHeaderBlock(clientIn, maxBytes = 16 * 1024, requireHttpPrefix = true)
             val requestLine = connectRequest.headerText.lineSequence().firstOrNull().orEmpty().trim()
             val parsedConnect = parseConnectTarget(connectRequest.headerText)
 
@@ -111,7 +127,10 @@ class OpenVpnTransportRelay(
             val targetSslPort = server.sslPort.takeIf { it > 0 } ?: 443
 
             val ovpnTargetHost = parsedConnect?.first?.takeIf { it.isNotBlank() } ?: server.host
-            val ovpnTargetPort = parsedConnect?.second ?: if (tweak.setupMode == SetupMode.HTTP_PAYLOAD) targetTcpPort else targetSslPort
+            val ovpnTargetPort = when (tweak.setupMode) {
+                SetupMode.SSL_SNI -> parsedConnect?.second ?: targetSslPort
+                else -> parsedConnect?.second ?: targetTcpPort
+            }
             val effectiveServer = server.copy(
                 host = ovpnTargetHost.ifBlank { server.host },
                 port = ovpnTargetPort,
@@ -139,6 +158,7 @@ class OpenVpnTransportRelay(
                     )
                     val proxyHost = if (tweak.useDefaultProxy) effectiveServer.host else resolvedCustomProxy.first
                     val proxyPort = resolvedCustomProxy.second
+                    inspectedRemotePort = proxyPort
 
                     onLog(LogLevel.PROTOCOL, "Injecting", LogStyle.DEFAULT)
                     val raw = openProtectedTcp(proxyHost, proxyPort)
@@ -165,10 +185,25 @@ class OpenVpnTransportRelay(
                             clientOut.write(handshake.trailingBytes)
                             clientOut.flush()
                         } else if (handshake.trailingBytes.isNotEmpty()) {
-                            onLog(LogLevel.WARN, "OpenVPN proxy returned unexpected text stream after handshake", LogStyle.WARNING)
+                            handleUnexpectedPlainTextStream(handshake.trailingBytes, proxyPort)
                             clientOut.close()
                             return
                         }
+                        if (connectRequest.trailingBytes.isNotEmpty()) {
+                            raw.getOutputStream().write(connectRequest.trailingBytes)
+                            raw.getOutputStream().flush()
+                        }
+                    } else if (handshake.statusLines.isEmpty() && handshake.trailingBytes.isNotEmpty()) {
+                        if (looksLikeUnexpectedPlainTextStream(handshake.trailingBytes)) {
+                            handleUnexpectedPlainTextStream(handshake.trailingBytes, proxyPort)
+                            clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                            clientOut.flush()
+                            return
+                        }
+                        // Non-HTTP binary stream arrived immediately after payload (e.g. direct OpenVPN)
+                        send200Established(clientOut)
+                        clientOut.write(handshake.trailingBytes)
+                        clientOut.flush()
                         if (connectRequest.trailingBytes.isNotEmpty()) {
                             raw.getOutputStream().write(connectRequest.trailingBytes)
                             raw.getOutputStream().flush()
@@ -185,6 +220,7 @@ class OpenVpnTransportRelay(
                 SetupMode.SSL_SNI -> {
                     val resolvedSni = PayloadFormatter.resolveSniRotation(tweak.sniHost, effectiveServer.host)
                     onLog(LogLevel.PROTOCOL, "<b>Using Custom (SNI) Host:</b> ${maskHost(resolvedSni)}", LogStyle.DEFAULT)
+                    inspectedRemotePort = ovpnTargetPort
 
                     val raw = openProtectedTcp(effectiveServer.host, ovpnTargetPort)
                     val ssl = wrapWithSniTls(
@@ -211,10 +247,15 @@ class OpenVpnTransportRelay(
                         rawProxy = tweak.remoteProxyHost,
                         fallbackHost = effectiveServer.host,
                         configuredPort = tweak.remoteProxyPort,
-                        defaultPort = ovpnTargetPort,
+                        defaultPort = targetSslPort,
                     )
                     val upstreamHost = if (tweak.useDefaultProxy) effectiveServer.host else resolvedCustomProxy.first
-                    val upstreamPort = resolvedCustomProxy.second
+                    val upstreamPort = if (tweak.useDefaultProxy) {
+                        tweak.remoteProxyPort.takeIf { it > 0 } ?: targetSslPort
+                    } else {
+                        resolvedCustomProxy.second
+                    }
+                    inspectedRemotePort = upstreamPort
 
                     val raw = openProtectedTcp(upstreamHost, upstreamPort)
                     val ssl = wrapWithSniTls(
@@ -235,28 +276,50 @@ class OpenVpnTransportRelay(
                             tweak = tweak,
                             requestLine = requestLine,
                             fullRequest = connectRequest.headerText,
-                            targetPort = upstreamPort,
+                            targetPort = ovpnTargetPort,
                         )
 
-                        val handshake = readValidTunnelHandshakeResponse(ssl.inputStream)
-                        handshake.statusLines.forEach { line ->
-                            onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(line)}</b>", LogStyle.BOLD)
-                        }
-                        if (!handshake.accepted) {
-                            onLog(LogLevel.ERROR, "OpenVPN SSL payload handshake rejected (${handshake.statusLines.lastOrNull().orEmpty()})", LogStyle.ERROR)
-                            clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                            clientOut.flush()
-                            return
-                        }
-                        awaitingPostContinueHttp = handshake.lastStatusCode == 100
-                        send200Established(clientOut)
-                        if (handshake.trailingBytes.isNotEmpty() && !looksLikeUnexpectedPlainTextStream(handshake.trailingBytes)) {
-                            clientOut.write(handshake.trailingBytes)
-                            clientOut.flush()
-                        } else if (handshake.trailingBytes.isNotEmpty()) {
-                            onLog(LogLevel.WARN, "OpenVPN SSL relay returned unexpected text stream after handshake", LogStyle.WARNING)
-                            clientOut.close()
-                            return
+                        val expectsHttpHandshake = tweak.tunnelType.contains("WS", ignoreCase = true) ||
+                            tweak.tunnelType.contains("Proxy", ignoreCase = true) ||
+                            tweak.remoteProxyHost.isNotBlank() ||
+                            payloadStartsLikeHttpRequest(tweak.customPayload)
+
+                        if (expectsHttpHandshake) {
+                            val handshake = readValidTunnelHandshakeResponse(ssl.inputStream)
+                            handshake.statusLines.forEach { line ->
+                                onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(line)}</b>", LogStyle.BOLD)
+                            }
+                            if (handshake.accepted) {
+                                awaitingPostContinueHttp = handshake.lastStatusCode == 100
+                                send200Established(clientOut)
+                                if (handshake.trailingBytes.isNotEmpty() && !looksLikeUnexpectedPlainTextStream(handshake.trailingBytes)) {
+                                    clientOut.write(handshake.trailingBytes)
+                                    clientOut.flush()
+                                } else if (handshake.trailingBytes.isNotEmpty()) {
+                                    handleUnexpectedPlainTextStream(handshake.trailingBytes, upstreamPort)
+                                    clientOut.close()
+                                    return
+                                }
+                            } else if (handshake.statusLines.isEmpty() && handshake.trailingBytes.isNotEmpty()) {
+                                if (looksLikeUnexpectedPlainTextStream(handshake.trailingBytes)) {
+                                    handleUnexpectedPlainTextStream(handshake.trailingBytes, upstreamPort)
+                                    clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                                    clientOut.flush()
+                                    return
+                                }
+                                send200Established(clientOut)
+                                clientOut.write(handshake.trailingBytes)
+                                clientOut.flush()
+                            } else {
+                                onLog(LogLevel.ERROR, "OpenVPN SSL payload handshake rejected (${handshake.statusLines.lastOrNull().orEmpty()})", LogStyle.ERROR)
+                                clientOut.write("HTTP/1.1 502 Bad Gateway\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                                clientOut.flush()
+                                return
+                            }
+                        } else {
+                            // Direct SSL + Payload (like TRP InjectorService MODE_SSL_DIRECT_WITH_PAYLOAD)
+                            awaitingPostContinueHttp = true
+                            send200Established(clientOut)
                         }
                     } else {
                         send200Established(clientOut)
@@ -268,6 +331,7 @@ class OpenVpnTransportRelay(
                 }
 
                 else -> {
+                    inspectedRemotePort = ovpnTargetPort
                     val raw = openProtectedTcp(effectiveServer.host, ovpnTargetPort)
                     upstream = raw
                     send200Established(clientOut)
@@ -277,7 +341,12 @@ class OpenVpnTransportRelay(
             val remote = upstream
             remote.soTimeout = 0
             runCatching { remote.keepAlive = true }
-            relayBidirectional(client, remote, awaitingPostContinueHttp)
+            relayBidirectional(
+                local = client,
+                remote = remote,
+                expectPossiblePostContinueHttp = awaitingPostContinueHttp,
+                remotePortForDiagnostics = inspectedRemotePort,
+            )
         } catch (t: Throwable) {
             if (!stopped.get()) {
                 onLog(LogLevel.WARN, "OpenVPN relay notice: ${t.message ?: t.javaClass.simpleName}", LogStyle.WARNING)
@@ -288,7 +357,20 @@ class OpenVpnTransportRelay(
         }
     }
 
+    private fun resolveRemoteEndpointAddress(host: String, port: Int): InetSocketAddress {
+        val clean = host.trim()
+        val cached = resolvedAddressCache[clean]
+        if (cached != null) return InetSocketAddress(cached, port)
+        val resolved = runCatching { InetAddress.getByName(clean) }.getOrNull()
+        if (resolved != null) {
+            resolvedAddressCache[clean] = resolved
+            return InetSocketAddress(resolved, port)
+        }
+        return InetSocketAddress(clean, port)
+    }
+
     private fun openProtectedTcp(host: String, port: Int): Socket {
+        val targetEndpoint = resolveRemoteEndpointAddress(host, port)
         // Bind first so Android allocates the native socket file descriptor before VpnService.protect()
         val sock = Socket().apply {
             runCatching { bind(InetSocketAddress(0)) }
@@ -297,7 +379,7 @@ class OpenVpnTransportRelay(
         }
         if (vpnService.protect(sock)) {
             onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
-            sock.connect(InetSocketAddress(host, port), 12_000)
+            sock.connect(targetEndpoint, 12_000)
             return sock
         }
 
@@ -310,11 +392,11 @@ class OpenVpnTransportRelay(
         }
         if (vpnService.protect(v4Sock)) {
             onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
-            v4Sock.connect(InetSocketAddress(host, port), 12_000)
+            v4Sock.connect(targetEndpoint, 12_000)
             return v4Sock
         }
 
-        v4Sock.connect(InetSocketAddress(host, port), 12_000)
+        v4Sock.connect(targetEndpoint, 12_000)
         if (vpnService.protect(v4Sock)) {
             onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
         } else {
@@ -349,15 +431,31 @@ class OpenVpnTransportRelay(
             LogStyle.DEFAULT,
         )
 
-        val handshakeLatch = CountDownLatch(1)
+        val loggedHandshake = AtomicBoolean(false)
         sslSocket.addHandshakeCompletedListener { event ->
-            val cipherSuite = event.session?.cipherSuite ?: sslSocket.session.cipherSuite
-            onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
-            onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
-            handshakeLatch.countDown()
+            if (loggedHandshake.compareAndSet(false, true)) {
+                val cipherSuite = event.session?.cipherSuite ?: sslSocket.session.cipherSuite
+                onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
+                onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
+            }
         }
-        sslSocket.startHandshake()
-        handshakeLatch.await(150, TimeUnit.MILLISECONDS)
+        try {
+            sslSocket.startHandshake()
+        } catch (t: Throwable) {
+            val reason = "TLS handshake failed (${tlsVersion.ifBlank { "TLS" }} on port $port): ${t.message ?: t.javaClass.simpleName}"
+            onLog(LogLevel.ERROR, reason, LogStyle.ERROR)
+            if (t is javax.net.ssl.SSLHandshakeException) {
+                onFatalMismatch(reason)
+            }
+            throw t
+        }
+        if (loggedHandshake.compareAndSet(false, true)) {
+            val cipherSuite = runCatching { sslSocket.session?.cipherSuite }.getOrNull().orEmpty()
+            if (cipherSuite.isNotBlank()) {
+                onLog(LogLevel.PROTOCOL, "<b>Cipher Suite: $cipherSuite</b>", LogStyle.BOLD)
+            }
+            onLog(LogLevel.PROTOCOL, "HandshakeCompleted!", LogStyle.DEFAULT)
+        }
         return sslSocket
     }
 
@@ -449,10 +547,30 @@ class OpenVpnTransportRelay(
         }
     }
 
+    private fun handleUnexpectedPlainTextStream(bytes: ByteArray, port: Int) {
+        val preview = String(bytes, 0, minOf(bytes.size, 64), Charsets.ISO_8859_1)
+            .lineSequence()
+            .firstOrNull()
+            .orEmpty()
+            .trim()
+        if (preview.startsWith("SSH-")) {
+            val msg = "Port $port returned SSH ($preview) instead of OpenVPN — set Server SSL/TCP Port to your OpenVPN port or switch to an SSH tweak"
+            onLog(LogLevel.ERROR, msg, LogStyle.ERROR)
+            onFatalMismatch(msg)
+        } else {
+            onLog(
+                LogLevel.WARN,
+                "Proxy/server sent non-OpenVPN response ($preview) — check payload/port pairing",
+                LogStyle.WARNING,
+            )
+        }
+    }
+
     private fun relayBidirectional(
         local: Socket,
         remote: Socket,
         expectPossiblePostContinueHttp: Boolean = false,
+        remotePortForDiagnostics: Int = 443,
     ) {
         val localIn = local.getInputStream()
         val localOut = local.getOutputStream()
@@ -471,6 +589,7 @@ class OpenVpnTransportRelay(
             remoteIn = remoteIn,
             localOut = localOut,
             expectPossiblePostContinueHttp = expectPossiblePostContinueHttp,
+            remotePortForDiagnostics = remotePortForDiagnostics,
         )
         runCatching { local.shutdownOutput() }
         upstreamWriter.join(500L)
@@ -492,6 +611,7 @@ class OpenVpnTransportRelay(
         remoteIn: InputStream,
         localOut: OutputStream,
         expectPossiblePostContinueHttp: Boolean,
+        remotePortForDiagnostics: Int,
     ) {
         runCatching {
             val buf = ByteArray(32_768)
@@ -499,7 +619,9 @@ class OpenVpnTransportRelay(
             if (firstRead <= 0) return@runCatching
 
             var initialBytes = buf.copyOf(firstRead)
-            if (expectPossiblePostContinueHttp && startsWithHttpResponse(initialBytes)) {
+            var hops = 0
+            while (expectPossiblePostContinueHttp && startsWithHttpResponse(initialBytes) && hops < 4) {
+                hops++
                 val chained = consumeHttpHeaderFromBufferAndStream(initialBytes, remoteIn)
                 val statusLine = chained.headerText.lineSequence().firstOrNull().orEmpty().trim()
                 if (statusLine.isNotBlank()) {
@@ -511,20 +633,12 @@ class OpenVpnTransportRelay(
                     return@runCatching
                 }
                 initialBytes = chained.trailingBytes
+                if (initialBytes.isEmpty()) break
             }
 
             if (initialBytes.isNotEmpty()) {
                 if (looksLikeUnexpectedPlainTextStream(initialBytes)) {
-                    val preview = String(initialBytes, 0, minOf(initialBytes.size, 64), Charsets.ISO_8859_1)
-                        .lineSequence()
-                        .firstOrNull()
-                        .orEmpty()
-                        .trim()
-                    onLog(
-                        LogLevel.WARN,
-                        "Proxy/server sent non-OpenVPN response ($preview) — check payload/port pairing",
-                        LogStyle.WARNING,
-                    )
+                    handleUnexpectedPlainTextStream(initialBytes, remotePortForDiagnostics)
                     return@runCatching
                 }
                 localOut.write(initialBytes)
@@ -542,6 +656,7 @@ class OpenVpnTransportRelay(
 
     fun stop() {
         stopped.set(true)
+        resolvedAddressCache.clear()
         acceptJob?.cancel()
         acceptJob = null
         runCatching { serverSocket?.close() }
@@ -562,7 +677,17 @@ class OpenVpnTransportRelay(
 
     private fun readValidTunnelHandshakeResponse(input: InputStream): TunnelHandshakeResult {
         val statusLines = mutableListOf<String>()
-        var current = readHttpHeaderBlock(input, maxBytes = 32 * 1024)
+        var current = readHttpHeaderBlock(input, maxBytes = 32 * 1024, requireHttpPrefix = false)
+        if (!startsWithHttpResponse(current.headerText.toByteArray(Charsets.ISO_8859_1))) {
+            val raw = current.headerText.toByteArray(Charsets.ISO_8859_1) + current.trailingBytes
+            return TunnelHandshakeResult(
+                accepted = false,
+                lastStatusCode = 0,
+                statusLines = emptyList(),
+                trailingBytes = raw,
+            )
+        }
+
         var statusLine = current.headerText.lineSequence().firstOrNull().orEmpty().trim()
         var statusCode = parseHttpStatusCode(statusLine)
         if (statusLine.isNotBlank()) statusLines += statusLine
@@ -628,7 +753,11 @@ class OpenVpnTransportRelay(
         return -1
     }
 
-    private fun readHttpHeaderBlock(input: InputStream, maxBytes: Int): HttpHeaderRead {
+    private fun readHttpHeaderBlock(
+        input: InputStream,
+        maxBytes: Int,
+        requireHttpPrefix: Boolean = true,
+    ): HttpHeaderRead {
         val collected = ByteArrayOutputStream()
         var headerEndIndex = -1
         while (collected.size() < maxBytes) {
@@ -637,6 +766,19 @@ class OpenVpnTransportRelay(
             collected.write(b)
             val arr = collected.toByteArray()
             val len = arr.size
+            // Fast-exit when reading an upstream response that isn't HTTP (e.g., SSH-2.0 banner or raw OpenVPN binary)
+            if (!requireHttpPrefix && len >= 5) {
+                val head = String(arr, 0, minOf(len, 5), Charsets.ISO_8859_1)
+                if (!head.startsWith("HTTP/")) {
+                    if (b == '\n'.code || len >= 64) {
+                        break
+                    }
+                    // Drain whatever non-HTTP bytes are immediately buffered without blocking for 15s
+                    if (input.available() == 0 && len >= 16) {
+                        break
+                    }
+                }
+            }
             if (len >= 4 &&
                 arr[len - 4] == '\r'.code.toByte() &&
                 arr[len - 3] == '\n'.code.toByte() &&
@@ -745,6 +887,22 @@ class OpenVpnTransportRelay(
                 text.startsWith("<!DOCTYPE", ignoreCase = true) ||
                 text.startsWith("<html", ignoreCase = true) ||
                 text.startsWith("SSH-")
+        }
+
+        internal fun payloadStartsLikeHttpRequest(payload: String): Boolean {
+            val clean = payload.trimStart()
+            return clean.startsWith("GET ", ignoreCase = true) ||
+                clean.startsWith("POST ", ignoreCase = true) ||
+                clean.startsWith("CONNECT ", ignoreCase = true) ||
+                clean.startsWith("HEAD ", ignoreCase = true) ||
+                clean.startsWith("PUT ", ignoreCase = true) ||
+                clean.startsWith("PATCH ", ignoreCase = true) ||
+                clean.startsWith("OPTIONS ", ignoreCase = true) ||
+                clean.startsWith("DELETE ", ignoreCase = true) ||
+                clean.contains("HTTP/1.", ignoreCase = true) ||
+                clean.contains("[method]", ignoreCase = true) ||
+                clean.contains("[raw]", ignoreCase = true) ||
+                clean.contains("[real_raw]", ignoreCase = true)
         }
 
         private fun isNumericIp(host: String): Boolean {

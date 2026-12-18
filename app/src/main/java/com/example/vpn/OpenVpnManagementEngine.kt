@@ -103,7 +103,8 @@ class OpenVpnManagementEngine(
         activeRelayPort = localRelayPort
         activeSetupMode = tweak.setupMode
         activeTargetPort = when (tweak.setupMode) {
-            SetupMode.SSL_SNI, SetupMode.SSL_PAYLOAD -> server.sslPort.takeIf { it > 0 } ?: 443
+            SetupMode.SSL_SNI -> server.sslPort.takeIf { it > 0 } ?: 443
+            SetupMode.SSL_PAYLOAD -> tweak.remoteProxyPort.takeIf { it > 0 } ?: server.sslPort.takeIf { it > 0 } ?: 443
             SetupMode.HTTP_PAYLOAD -> server.tcpPort.takeIf { it > 0 } ?: server.port.takeIf { it > 0 } ?: 1194
             else -> server.port.takeIf { it > 0 } ?: server.tcpPort.takeIf { it > 0 } ?: 1194
         }
@@ -210,7 +211,7 @@ class OpenVpnManagementEngine(
             if (!tunReady.isCompleted) {
                 tunReady.complete(
                     Result.failure(
-                        IllegalStateException("OpenVPN exited (code=$code) before opening TUN"),
+                        IllegalStateException(lastFatalReason ?: "OpenVPN exited (code=$code) before opening TUN"),
                     ),
                 )
             } else if (!stopped.get()) {
@@ -438,15 +439,21 @@ class OpenVpnManagementEngine(
                     if (formatted.isNotBlank()) {
                         emitUniqueProtocolLog(lvl, formatted, style)
                     }
-                    val isFatal = rawMsg.contains("Options error:", ignoreCase = true) ||
+                    val isImmediatelyFatal = rawMsg.contains("Options error:", ignoreCase = true) ||
                         rawMsg.contains("AUTH_FAILED", ignoreCase = true) ||
                         rawMsg.contains("FATAL:", ignoreCase = true) ||
                         rawMsg.contains("Exiting due to fatal error", ignoreCase = true)
-                    if (isFatal) {
+                    val isDiagnosticError = isImmediatelyFatal ||
+                        rawMsg.contains("TLS Error:", ignoreCase = true) ||
+                        rawMsg.contains("RESOLVE: Cannot resolve host address", ignoreCase = true) ||
+                        rawMsg.contains("Connection refused", ignoreCase = true) ||
+                        rawMsg.contains("No route to host", ignoreCase = true) ||
+                        rawMsg.contains("Connection reset", ignoreCase = true)
+                    if (isDiagnosticError) {
                         lastFatalReason = rawMsg
-                        if (!tunReady.isCompleted) {
-                            tunReady.complete(Result.failure(IllegalStateException(rawMsg)))
-                        }
+                    }
+                    if (isImmediatelyFatal && !tunReady.isCompleted) {
+                        tunReady.complete(Result.failure(IllegalStateException(rawMsg)))
                     }
                 }
             }
@@ -679,6 +686,16 @@ class OpenVpnManagementEngine(
         }
     }
 
+    fun notifyFatalTransportError(reason: String) {
+        lastFatalReason = reason
+        if (!tunReady.isCompleted) {
+            tunReady.complete(Result.failure(IllegalStateException(reason)))
+        } else if (!stopped.get()) {
+            onConnectionLost(reason)
+        }
+        stop()
+    }
+
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
         runCatching { sendCommand("signal SIGINT\n") }
@@ -693,7 +710,12 @@ class OpenVpnManagementEngine(
         ioJob?.cancel()
         stdoutJob?.cancel()
         if (!tunReady.isCompleted) {
-            tunReady.cancel()
+            val fatal = lastFatalReason
+            if (!fatal.isNullOrBlank()) {
+                tunReady.complete(Result.failure(IllegalStateException(fatal)))
+            } else {
+                tunReady.cancel()
+            }
         }
     }
 

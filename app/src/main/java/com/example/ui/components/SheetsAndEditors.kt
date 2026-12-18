@@ -99,6 +99,7 @@ fun ServerSelectorSheet(
     latencies: Map<String, Long?>,
     isProbing: Boolean,
     initialProtocolFilter: ProtocolType?,
+    allowedProtocols: Set<ProtocolType> = ProtocolType.entries.toSet(),
     onSelect: (ServerProfile) -> Unit,
     onDeleteCustom: (String) -> Unit,
     onProbeAll: () -> Unit,
@@ -106,12 +107,26 @@ fun ServerSelectorSheet(
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var protocolFilter by remember(initialProtocolFilter) { mutableStateOf(initialProtocolFilter) }
+    val lockedProtocol = remember(allowedProtocols) { allowedProtocols.singleOrNull() }
+    var protocolFilter by remember(initialProtocolFilter, allowedProtocols) {
+        mutableStateOf(
+            when {
+                lockedProtocol != null -> lockedProtocol
+                initialProtocolFilter != null && initialProtocolFilter in allowedProtocols -> initialProtocolFilter
+                else -> null
+            },
+        )
+    }
     var searchQuery by remember { mutableStateOf("") }
 
-    val filtered = remember(servers, protocolFilter, searchQuery) {
-        servers.filter { server ->
-            val matchesProto = server.isAutoSelect || protocolFilter == null || server.protocol == protocolFilter
+    val compatibleServers = remember(servers, allowedProtocols) {
+        servers.filter { it.isAutoSelect || it.protocol in allowedProtocols }
+    }
+
+    val filtered = remember(compatibleServers, protocolFilter, searchQuery, lockedProtocol) {
+        val activeProto = lockedProtocol ?: protocolFilter
+        compatibleServers.filter { server ->
+            val matchesProto = server.isAutoSelect || activeProto == null || server.protocol == activeProto
             val matchesQuery = searchQuery.isBlank() ||
                 server.name.contains(searchQuery, ignoreCase = true) ||
                 server.host.contains(searchQuery, ignoreCase = true) ||
@@ -141,15 +156,24 @@ fun ServerSelectorSheet(
             ) {
                 Column {
                     Text(
-                        text = "Select VPN Server",
+                        text = if (lockedProtocol != null) {
+                            "Select ${lockedProtocol.badgeLabel} Server"
+                        } else {
+                            "Select VPN Server"
+                        },
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = if (servers.isEmpty()) {
-                            "No custom servers configured"
-                        } else {
-                            "${servers.size} custom server${if (servers.size == 1) "" else "s"}"
+                        text = when {
+                            compatibleServers.isEmpty() && lockedProtocol != null ->
+                                "No ${lockedProtocol.badgeLabel} servers configured"
+                            compatibleServers.isEmpty() ->
+                                "No custom servers configured"
+                            lockedProtocol != null ->
+                                "${compatibleServers.size} ${lockedProtocol.badgeLabel} server${if (compatibleServers.size == 1) "" else "s"}"
+                            else ->
+                                "${compatibleServers.size} custom server${if (compatibleServers.size == 1) "" else "s"}"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -197,19 +221,30 @@ fun ServerSelectorSheet(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(
-                    selected = protocolFilter == null,
-                    onClick = { protocolFilter = null },
-                    label = { Text("All") },
-                    modifier = Modifier.testTag("filter_proto_all"),
-                )
-                ProtocolType.entries.forEach { proto ->
+                if (lockedProtocol != null) {
                     FilterChip(
-                        selected = protocolFilter == proto,
-                        onClick = { protocolFilter = if (protocolFilter == proto) null else proto },
-                        label = { Text(proto.badgeLabel) },
-                        modifier = Modifier.testTag("filter_proto_${proto.name.lowercase()}"),
+                        selected = true,
+                        onClick = {},
+                        label = { Text("${lockedProtocol.badgeLabel} Only (Payload Setup)") },
+                        modifier = Modifier.testTag("filter_proto_${lockedProtocol.name.lowercase()}"),
                     )
+                } else {
+                    FilterChip(
+                        selected = protocolFilter == null,
+                        onClick = { protocolFilter = null },
+                        label = { Text("All") },
+                        modifier = Modifier.testTag("filter_proto_all"),
+                    )
+                    ProtocolType.entries
+                        .filter { it in allowedProtocols }
+                        .forEach { proto ->
+                            FilterChip(
+                                selected = protocolFilter == proto,
+                                onClick = { protocolFilter = if (protocolFilter == proto) null else proto },
+                                label = { Text(proto.badgeLabel) },
+                                modifier = Modifier.testTag("filter_proto_${proto.name.lowercase()}"),
+                            )
+                        }
                 }
             }
 
@@ -232,18 +267,27 @@ fun ServerSelectorSheet(
                             modifier = Modifier.size(36.dp),
                         )
                         Text(
-                            text = if (servers.isEmpty()) {
-                                "No custom servers added yet"
-                            } else {
-                                "No servers match the filter"
+                            text = when {
+                                compatibleServers.isEmpty() && lockedProtocol != null ->
+                                    "No ${lockedProtocol.badgeLabel} servers added yet"
+                                compatibleServers.isEmpty() ->
+                                    "No custom servers added yet"
+                                else ->
+                                    "No servers match the filter"
                             },
                             style = MaterialTheme.typography.titleMedium,
                         )
-                        if (servers.isEmpty()) {
+                        if (compatibleServers.isEmpty()) {
                             Button(onClick = onOpenCustomEditor) {
                                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Add Custom Server")
+                                Text(
+                                    if (lockedProtocol != null) {
+                                        "Add ${lockedProtocol.badgeLabel} Server"
+                                    } else {
+                                        "Add Custom Server"
+                                    },
+                                )
                             }
                         }
                     }
@@ -511,7 +555,7 @@ fun TweakSelectorSheet(
                 ) {
                     items(filtered, key = { it.id }) { tweak ->
                         val isSelected = tweak.id == selectedTweakId
-                        val compatible = activeProtocol in tweak.supportedProtocols
+                        val compatible = activeProtocol in tweak.compatibleProtocols()
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()

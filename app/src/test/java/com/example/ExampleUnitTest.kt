@@ -330,7 +330,7 @@ class ExampleUnitTest {
         assertTrue(sslConfig.contains("http-proxy 127.0.0.1 45678\n"))
         assertTrue(sslConfig.contains("http-proxy-retry\n"))
         assertTrue(sslConfig.contains("connect-retry 1\n"))
-        assertTrue(sslConfig.contains("connect-retry-max 9\n"))
+        assertTrue(sslConfig.contains("connect-retry-max 4\n"))
         assertTrue(sslConfig.contains("tls-cert-profile insecure\n"))
         assertTrue(
             OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(
@@ -734,5 +734,150 @@ class ExampleUnitTest {
         assertFalse(effective.contains("fragment"))
         assertFalse(effective.contains("mtu-disc"))
         assertTrue(effective.contains("proto tcp-client"))
+    }
+
+    @Test
+    fun tweakProfile_compatibleProtocols_filtersStrictlyPerProtocol() {
+        val ovpnTweak = TweakProfile(
+            id = "t_ovpn",
+            name = "1.3 SSL",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            targetProtocol = ProtocolType.OPENVPN,
+            setupMode = SetupMode.SSL_SNI,
+        )
+        assertEquals(setOf(ProtocolType.OPENVPN), ovpnTweak.compatibleProtocols())
+
+        val sshTweak = TweakProfile(
+            id = "t_ssh",
+            name = "SSH WS",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.SSH),
+            targetProtocol = ProtocolType.SSH,
+            setupMode = SetupMode.HTTP_PAYLOAD,
+        )
+        assertEquals(setOf(ProtocolType.SSH), sshTweak.compatibleProtocols())
+
+        val hy2Tweak = TweakProfile(
+            id = "t_hy2",
+            name = "UDP Hysteria",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.HYSTERIA2),
+            targetProtocol = ProtocolType.HYSTERIA2,
+            setupMode = SetupMode.HYSTERIA_OBFS,
+        )
+        assertEquals(setOf(ProtocolType.HYSTERIA2), hy2Tweak.compatibleProtocols())
+
+        val dnsttTweak = TweakProfile(
+            id = "t_dnstt",
+            name = "SlowDNS",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.DNSTT),
+            targetProtocol = ProtocolType.DNSTT,
+            setupMode = SetupMode.DNSTT_UDP,
+        )
+        assertEquals(setOf(ProtocolType.DNSTT), dnsttTweak.compatibleProtocols())
+
+        val v2rayTweak = TweakProfile(
+            id = "t_v2",
+            name = "V2Ray VLESS",
+            networkTag = "Custom",
+            tunnelType = "V2ray",
+            supportedProtocols = listOf(ProtocolType.V2RAY),
+            targetProtocol = ProtocolType.V2RAY,
+            setupMode = SetupMode.V2RAY_SNI_OVERRIDE,
+        )
+        assertEquals(setOf(ProtocolType.V2RAY), v2rayTweak.compatibleProtocols())
+    }
+
+    @Test
+    fun openVpnConfigNormalizer_injectsNobindStripsLocalPortsAndPreservesSslPayloadBackendPort() {
+        val raw = """
+            client
+            dev tun
+            proto tcp
+            remote 45.77.10.20 1194
+            lport 1194
+            local 192.168.1.10
+            fast-io
+            <http-proxy-user-pass>
+            proxyuser
+            proxypass
+            </http-proxy-user-pass>
+            auth-user-pass
+        """.trimIndent()
+        val server = ServerProfile(
+            id = "ovpn_ports",
+            name = "OVPN Port Node",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            host = "45.77.10.20",
+            port = 1194,
+            tcpPort = 1194,
+            sslPort = 443,
+            ovpnRawContent = raw,
+        )
+
+        val sslSniTweak = TweakProfile(
+            id = "twk_sni",
+            name = "SSL SNI",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.SSL_SNI,
+            sniHost = "cdn.example.com",
+        )
+        val sniEffective = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, sslSniTweak, localRelayPort = 8989)
+        assertTrue(sniEffective.contains("nobind\n"))
+        assertTrue(sniEffective.contains("persist-key\n"))
+        assertFalse(sniEffective.contains("lport"))
+        assertFalse(sniEffective.contains("local 192.168.1.10"))
+        assertFalse(sniEffective.contains("fast-io"))
+        assertFalse(sniEffective.contains("<http-proxy-user-pass>"))
+        assertFalse(sniEffective.contains("proxyuser"))
+        assertTrue(sniEffective.contains("remote 45.77.10.20 443\n"))
+
+        val sslPayloadTweak = TweakProfile(
+            id = "twk_ssl_payload",
+            name = "SSL Payload",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.SSL_PAYLOAD,
+            remoteProxyPort = 443,
+            customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]",
+        )
+        val sslPayloadEffective = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, sslPayloadTweak, localRelayPort = 8989)
+        assertTrue(sslPayloadEffective.contains("remote 45.77.10.20 1194\n"))
+        assertFalse(sslPayloadEffective.contains("remote 45.77.10.20 443\n"))
+
+        val httpPayloadTweak = TweakProfile(
+            id = "twk_http_payload",
+            name = "HTTP Payload",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.OPENVPN),
+            setupMode = SetupMode.HTTP_PAYLOAD,
+            remoteProxyPort = 8080,
+            customPayload = "CONNECT [host_port] HTTP/1.1[crlf][crlf]",
+        )
+        val httpEffective = OpenVpnConfigNormalizer.buildEffectiveOvpnConfig(server, httpPayloadTweak, localRelayPort = 8989)
+        assertTrue(httpEffective.contains("remote 45.77.10.20 1194\n"))
+    }
+
+    @Test
+    fun openVpnTransportRelay_detectsHttpPayloadAndSshBannerMismatch() {
+        assertTrue(
+            com.example.vpn.OpenVpnTransportRelay.payloadStartsLikeHttpRequest(
+                "GET wss://cdn.example.com/ HTTP/1.1[crlf]Host: [host][crlf][crlf]",
+            ),
+        )
+        assertFalse(
+            com.example.vpn.OpenVpnTransportRelay.payloadStartsLikeHttpRequest(
+                "\u0000\u0010raw-binary-prefix",
+            ),
+        )
+        assertTrue(
+            com.example.vpn.OpenVpnTransportRelay.looksLikeUnexpectedPlainTextStream(
+                "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10\r\n".toByteArray(Charsets.ISO_8859_1),
+            ),
+        )
     }
 }

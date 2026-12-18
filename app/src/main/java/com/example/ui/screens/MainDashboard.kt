@@ -168,6 +168,7 @@ fun AtNetVpnDashboard(
     var serverSheetInitialFilter by remember { mutableStateOf<ProtocolType?>(null) }
     var showTweakSheet by remember { mutableStateOf(false) }
     var showCustomServerEditor by remember { mutableStateOf(false) }
+    var customServerInitialProtocol by remember { mutableStateOf(ProtocolType.OPENVPN) }
     var showCustomTweakEditor by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
@@ -338,6 +339,7 @@ fun AtNetVpnDashboard(
                         testTag = "drawer_add_own_server",
                         onClick = {
                             scope.launch { drawerState.close() }
+                            customServerInitialProtocol = uiState.compatibleProtocols.singleOrNull() ?: ProtocolType.OPENVPN
                             showCustomServerEditor = true
                         },
                     )
@@ -699,10 +701,13 @@ fun AtNetVpnDashboard(
                     // Spinner 1: Server Selection Card (hidden & disabled when V2RAY tweak is active)
                     if (!uiState.isV2rayMode) {
                         val selectedServer = uiState.selectedServer
+                        val requiredProto = uiState.compatibleProtocols.singleOrNull()
                         SelectorCard(
                             testTag = "server_selector_card",
-                            title = selectedServer?.name ?: "Select Server",
+                            title = selectedServer?.name ?: "Select ${requiredProto?.badgeLabel ?: ""} Server".replace("  ", " "),
                             subtitle = when {
+                                selectedServer == null && requiredProto != null ->
+                                    "Tap to add ${requiredProto.badgeLabel} Server"
                                 selectedServer == null -> "Tap to add Custom Server"
                                 else -> "${selectedServer.protocol.badgeLabel} • ${selectedServer.host.ifBlank { "Profile" }}:${selectedServer.port}"
                             },
@@ -853,9 +858,17 @@ fun AtNetVpnDashboard(
                             ) {
                                 when {
                                     !uiState.isV2rayMode && uiState.selectedServer == null -> {
+                                        val requiredProto = uiState.compatibleProtocols.singleOrNull()
                                         scope.launch {
-                                            snackbarHostState.showSnackbar("Add a Custom Server first")
+                                            snackbarHostState.showSnackbar(
+                                                if (requiredProto != null) {
+                                                    "Add a ${requiredProto.badgeLabel} Server first"
+                                                } else {
+                                                    "Add a Custom Server first"
+                                                },
+                                            )
                                         }
+                                        customServerInitialProtocol = requiredProto ?: ProtocolType.OPENVPN
                                         showCustomServerEditor = true
                                     }
                                     uiState.isV2rayMode && uiState.selectedTweak == null -> {
@@ -918,6 +931,7 @@ fun AtNetVpnDashboard(
             latencies = uiState.serverLatenciesMs,
             isProbing = uiState.isProbingLatencies,
             initialProtocolFilter = serverSheetInitialFilter,
+            allowedProtocols = uiState.compatibleProtocols,
             onSelect = { srv ->
                 viewModel.selectServer(srv)
                 showServerSheet = false
@@ -926,6 +940,7 @@ fun AtNetVpnDashboard(
             onProbeAll = { viewModel.probeAllServerLatencies() },
             onOpenCustomEditor = {
                 showServerSheet = false
+                customServerInitialProtocol = uiState.compatibleProtocols.singleOrNull() ?: ProtocolType.OPENVPN
                 showCustomServerEditor = true
             },
             onDismiss = { showServerSheet = false },
@@ -952,6 +967,7 @@ fun AtNetVpnDashboard(
 
     if (showCustomServerEditor) {
         CustomServerEditorDialog(
+            initialProtocol = customServerInitialProtocol,
             onPreviewXray = { uri -> viewModel.previewXrayJson(uri) },
             onSave = { srv ->
                 viewModel.saveCustomServer(srv)

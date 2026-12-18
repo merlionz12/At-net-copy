@@ -96,7 +96,20 @@ class AtNetVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        disconnectVpn("Disconnected")
+        val telemetry = VpnRuntimeState.telemetry.value
+        val stillRunning = activeSessionProtocol != null ||
+            connectJob?.isActive == true ||
+            telemetry.status == ConnectionStatus.CONNECTING ||
+            telemetry.status == ConnectionStatus.CONNECTED
+        if (stillRunning) {
+            disconnectVpn("Disconnected")
+        } else {
+            connectAttemptCounter.incrementAndGet()
+            connectJob?.cancel()
+            telemetryJob?.cancel()
+            cleanupActiveTunnel()
+            activeSessionProtocol = null
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -179,10 +192,15 @@ class AtNetVpnService : VpnService() {
             )
             displayServerName = selectedTweak.name
         } else {
-            val rawServer = servers.firstOrNull { it.id == prefs.selectedServerId }
-                ?: servers.firstOrNull()
-            if (rawServer == null) {
-                val msg = "No Server configured. Add a server via Custom Setup first."
+            val compatibleProtocols = selectedTweak.compatibleProtocols()
+            val compatibleServers = servers.filter { it.isAutoSelect || it.protocol in compatibleProtocols }
+            val concreteCompatible = compatibleServers.filter { !it.isAutoSelect }
+            val rawServer = compatibleServers.firstOrNull { it.id == prefs.selectedServerId }
+                ?: concreteCompatible.firstOrNull()
+                ?: compatibleServers.firstOrNull()
+            if (rawServer == null || concreteCompatible.isEmpty()) {
+                val requiredLabel = compatibleProtocols.joinToString(" / ") { it.badgeLabel }
+                val msg = "No $requiredLabel Server configured for '${selectedTweak.name}'. Add a matching server via Custom Setup."
                 VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
                 VpnRuntimeState.updateTelemetry {
                     it.copy(status = ConnectionStatus.ERROR, statusDetail = msg)
@@ -191,7 +209,7 @@ class AtNetVpnService : VpnService() {
                 return
             }
             resolvedServer = if (rawServer.isAutoSelect) {
-                resolveBestServer(servers, selectedTweak)
+                resolveBestServer(concreteCompatible, selectedTweak) ?: concreteCompatible.first()
             } else {
                 rawServer
             }
@@ -238,9 +256,12 @@ class AtNetVpnService : VpnService() {
                     SetupMode.SSL_SNI,
                     SetupMode.SSL_PAYLOAD,
                     -> {
-                        val relay = OpenVpnTransportRelay(this, serviceScope) { level, msg, style ->
-                            VpnRuntimeState.log(level, msg, style)
-                        }
+                        val relay = OpenVpnTransportRelay(
+                            vpnService = this,
+                            scope = serviceScope,
+                            onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
+                            onFatalMismatch = { reason -> openVpnEngine?.notifyFatalTransportError(reason) },
+                        )
                         openVpnRelay = relay
                         relay.start(resolvedServer, selectedTweak)
                     }
@@ -306,8 +327,12 @@ class AtNetVpnService : VpnService() {
                 val ovpnRemote = com.example.data.converter.OpenVpnConfigNormalizer
                     .extractRemoteEndpoint(resolvedServer.ovpnRawContent)
                 val pingPort = when {
-                    selectedTweak.setupMode == SetupMode.SSL_SNI ||
-                        selectedTweak.setupMode == SetupMode.SSL_PAYLOAD -> resolvedServer.sslPort
+                    selectedTweak.setupMode == SetupMode.SSL_SNI ->
+                        resolvedServer.sslPort.takeIf { it > 0 } ?: 443
+                    selectedTweak.setupMode == SetupMode.SSL_PAYLOAD ->
+                        selectedTweak.remoteProxyPort.takeIf { it > 0 }
+                            ?: resolvedServer.sslPort.takeIf { it > 0 }
+                            ?: 443
                     ovpnRemote?.port != null && resolvedServer.tcpPort == 110 -> ovpnRemote.port
                     resolvedServer.tcpPort > 0 -> resolvedServer.tcpPort
                     else -> resolvedServer.port
@@ -542,15 +567,10 @@ class AtNetVpnService : VpnService() {
     private suspend fun resolveBestServer(
         servers: List<ServerProfile>,
         tweak: TweakProfile,
-    ): ServerProfile {
-        val candidates = servers.filter { !it.isAutoSelect }
-        val compatible = when {
-            tweak.targetProtocol != null ->
-                candidates.filter { it.protocol == tweak.targetProtocol }
-            else ->
-                candidates.filter { it.protocol in tweak.supportedProtocols }
-        }.ifEmpty { candidates }
-        if (compatible.isEmpty()) return servers.first()
+    ): ServerProfile? {
+        val allowedProtocols = tweak.compatibleProtocols()
+        val compatible = servers.filter { !it.isAutoSelect && it.protocol in allowedProtocols }
+        if (compatible.isEmpty()) return null
 
         VpnRuntimeState.log(LogLevel.INFO, "Auto Select probing ${compatible.size} server nodes...")
         var best = compatible.first()
@@ -940,6 +960,14 @@ class AtNetVpnService : VpnService() {
     }
 
     private fun disconnectVpn(reason: String) {
+        val stoppedProto = activeSessionProtocol
+        val hadActiveSession = stoppedProto != null ||
+            connectJob?.isActive == true ||
+            openVpnEngine != null ||
+            sshEngine != null ||
+            nativeTProxyActive ||
+            nativeProcess != null ||
+            tunInterface != null
         connectAttemptCounter.incrementAndGet()
         connectJob?.cancel()
         telemetryJob?.cancel()
@@ -953,7 +981,7 @@ class AtNetVpnService : VpnService() {
                 statusDetail = reason,
             )
         }
-        if (activeSessionProtocol != ProtocolType.SSH) {
+        if (hadActiveSession && stoppedProto != ProtocolType.SSH) {
             VpnRuntimeState.log(LogLevel.INFO, "Tunnel closed ($reason)")
         }
         activeSessionProtocol = null

@@ -196,6 +196,7 @@ private fun <T> AtNetDropdownField(
 
 @Composable
 fun CustomServerEditorDialog(
+    initialProtocol: ProtocolType = ProtocolType.OPENVPN,
     onPreviewXray: (String) -> Result<String>,
     onSave: (ServerProfile) -> Unit,
     onDismiss: () -> Unit,
@@ -208,7 +209,7 @@ fun CustomServerEditorDialog(
     var host by remember { mutableStateOf("") }
     var serverType by remember { mutableStateOf("WS Server") }
     var selectedFlag by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var selectedProtocol by remember { mutableStateOf(ProtocolType.OPENVPN) }
+    var selectedProtocol by remember(initialProtocol) { mutableStateOf(initialProtocol) }
 
     // Ports & Auth
     var tcpPortText by remember { mutableStateOf("110") }
