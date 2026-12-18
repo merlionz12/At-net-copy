@@ -356,15 +356,27 @@ class ExampleUnitTest {
             com.example.vpn.OpenVpnTransportRelay.formatStatusLogLine("HTTP/1.1 101 Switching Protocols"),
         )
         assertEquals(
+            "Status: 100 (Continue)",
+            com.example.vpn.OpenVpnTransportRelay.formatStatusLogLine("HTTP/1.1 100 Continue"),
+        )
+        assertEquals(
             "Control Channel: TLSv1.3, cipher TLS_AES_256_GCM_SHA384",
             OpenVpnManagementEngine.cleanMachineLogLine("1700000000.123456 1a Control Channel: TLSv1.3, cipher TLS_AES_256_GCM_SHA384"),
         )
         assertEquals(
-            "SSL Handshake: peer certificate: CN=server",
+            "TLS Handshake: peer certificate: CN=server",
             OpenVpnManagementEngine.formatOpenVpnProtocolMessage("Control Channel: peer certificate: CN=server"),
         )
         assertEquals(
-            "Connecting to [****************]:443 (127.0.0.1) via TCPv4-via-HTTP",
+            "Tunnel Options:V4,dev-type tun",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage("Local Options String (VER=V4): 'V4,dev-type tun'"),
+        )
+        assertEquals(
+            "Sending Peer Info: IV_VER=3.12",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage("Sending Peer Info: IV_VER=3.12"),
+        )
+        assertEquals(
+            "",
             OpenVpnManagementEngine.formatOpenVpnProtocolMessage(
                 "Attempting to establish TCP connection with [AF_INET]127.0.0.1:8989 [nonblock]",
                 targetPort = 443,
@@ -372,22 +384,32 @@ class ExampleUnitTest {
             ),
         )
         assertEquals(
+            "Connecting to [****************]:443 via TCPv4",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage(
+                "Attempting to establish TCP connection with [AF_INET]127.0.0.1:8989 [nonblock]",
+                targetPort = 443,
+                viaHttpProxy = false,
+            ),
+        )
+        assertEquals(
             "PROTOCOL OPTIONS: cipher AES-128-GCM, peer-id 4",
             OpenVpnManagementEngine.formatOpenVpnProtocolMessage("Data Channel: cipher AES-128-GCM, peer-id 4"),
         )
         assertEquals(
-            "OPTIONS: 0 [route] [0.0.0.0]",
-            OpenVpnManagementEngine.formatOpenVpnProtocolMessage("PUSH: Received control message: 0 [route] [0.0.0.0]"),
+            "OPTIONS: 0 [route] [0.0.0.0] [0.0.0.0] [vpn_gateway] 1 [ping] [10]",
+            OpenVpnManagementEngine.formatOpenVpnProtocolMessage(
+                "PUSH: Received control message: 'PUSH_REPLY,route 0.0.0.0 0.0.0.0 vpn_gateway,ping 10'",
+            ),
         )
 
         com.example.vpn.VpnRuntimeState.clearLogs()
         com.example.vpn.VpnRuntimeState.log(
             com.example.vpn.LogLevel.PROTOCOL,
-            "UDP Connected Successfully",
+            "CONNECTED",
             com.example.vpn.LogStyle.SUCCESS_GREEN,
         )
         val logged = com.example.vpn.VpnRuntimeState.logs.value.single()
-        assertEquals("UDP Connected Successfully", logged.message)
+        assertEquals("CONNECTED", logged.message)
         assertEquals(com.example.vpn.LogStyle.SUCCESS_GREEN, logged.style)
         assertTrue(Regex("^\\d{2}:\\d{2}:\\d{2} (AM|PM)$").matches(logged.timestamp))
     }

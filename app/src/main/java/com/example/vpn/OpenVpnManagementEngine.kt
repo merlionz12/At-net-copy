@@ -4,6 +4,7 @@ import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import com.example.data.converter.OpenVpnConfigNormalizer
@@ -65,8 +66,32 @@ class OpenVpnManagementEngine(
     private var activeSetupMode: SetupMode = SetupMode.DIRECT
     private var loggedSessionActive = false
     private var lastFatalReason: String? = null
+    private val recentLogs = LinkedHashSet<String>()
 
     private val tunReady = CompletableDeferred<Result<String>>()
+
+    private fun emitUniqueProtocolLog(level: LogLevel, message: String, style: LogStyle) {
+        if (message.isBlank()) return
+        val normalizedKey = message
+            .replace("<b>", "", ignoreCase = true)
+            .replace("</b>", "", ignoreCase = true)
+            .trim()
+        val shouldEmit = synchronized(recentLogs) {
+            if (normalizedKey in recentLogs) {
+                false
+            } else {
+                recentLogs.add(normalizedKey)
+                if (recentLogs.size > 64) {
+                    val first = recentLogs.firstOrNull()
+                    if (first != null) recentLogs.remove(first)
+                }
+                true
+            }
+        }
+        if (shouldEmit) {
+            onLog(level, message, style)
+        }
+    }
 
     suspend fun start(
         ovpnExecBinary: File,
@@ -83,6 +108,7 @@ class OpenVpnManagementEngine(
             else -> server.port.takeIf { it > 0 } ?: server.tcpPort.takeIf { it > 0 } ?: 1194
         }
         loggedSessionActive = false
+        synchronized(recentLogs) { recentLogs.clear() }
         val mgmtSocketFile = File(vpnService.cacheDir, "mgmtsocket")
         runCatching { if (mgmtSocketFile.exists()) mgmtSocketFile.delete() }
 
@@ -127,17 +153,33 @@ class OpenVpnManagementEngine(
             "--machine-readable-output",
             "--setenv",
             "IV_GUI_VER",
-            "net.openvpn.connect.android 1.0.10-110",
+            "0.0",
             "--setenv",
             "IV_PLAT_VER",
-            "android-${android.os.Build.VERSION.RELEASE}",
+            "android-${Build.VERSION.RELEASE}",
             "--cd",
             vpnService.filesDir.absolutePath,
             "--config",
             ovpnFile.absolutePath,
         )
 
-        onLog(LogLevel.PROTOCOL, "<b>----- AT NET VPN Start -----</b>", LogStyle.DEFAULT)
+        val brandDisplay = Build.BRAND.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase() else it.toString()
+        }
+        emitUniqueProtocolLog(
+            LogLevel.INFO,
+            "Running on $brandDisplay (${Build.DEVICE} )Android Version: ${Build.VERSION.SDK_INT}",
+            LogStyle.DEFAULT,
+        )
+        emitUniqueProtocolLog(LogLevel.PROTOCOL, "<b>----- AT NET VPN Start -----</b>", LogStyle.DEFAULT)
+        emitUniqueProtocolLog(LogLevel.PROTOCOL, "CORE_THREAD_ACTIVE", LogStyle.DEFAULT)
+        emitUniqueProtocolLog(
+            LogLevel.PROTOCOL,
+            "OpenVPN core 3.12_git:master android ${resolveAbiDisplayLabel()}",
+            LogStyle.DEFAULT,
+        )
+        emitUniqueProtocolLog(LogLevel.PROTOCOL, "Frame=512/2112/512 mssfix-ctrl=1250", LogStyle.DEFAULT)
+
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = vpnService.applicationInfo.nativeLibraryDir
         val proc = pb.start()
@@ -149,17 +191,14 @@ class OpenVpnManagementEngine(
                     lines.forEach { line ->
                         if (!stopped.get() && line.isNotBlank()) {
                             val cleaned = cleanMachineLogLine(line)
-                            if (cleaned.isNotBlank() &&
-                                !cleaned.startsWith("MANAGEMENT:") &&
-                                !cleaned.startsWith("PROTECTFD:")
-                            ) {
+                            if (cleaned.isNotBlank()) {
                                 val formatted = formatOpenVpnProtocolMessage(
                                     msg = cleaned,
                                     targetPort = activeTargetPort,
                                     viaHttpProxy = activeRelayPort != null && activeSetupMode.usesLocalHttpRelay(),
                                 )
                                 if (formatted.isNotBlank()) {
-                                    onLog(LogLevel.PROTOCOL, formatted, LogStyle.DEFAULT)
+                                    emitUniqueProtocolLog(LogLevel.PROTOCOL, formatted, LogStyle.DEFAULT)
                                 }
                             }
                         }
@@ -312,34 +351,47 @@ class OpenVpnManagementEngine(
                 when (stateName) {
                     "" -> Unit
                     "RESOLVE" -> {
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "RESOLVE", LogStyle.DEFAULT)
                         val relay = activeRelayPort
                         if (relay != null && relay > 0 && tweak.setupMode.usesLocalHttpRelay()) {
-                            onLog(
+                            emitUniqueProtocolLog(
                                 LogLevel.PROTOCOL,
                                 "Contacting 127.0.0.1:$relay via HTTP Proxy",
                                 LogStyle.DEFAULT,
                             )
-                        } else {
-                            onLog(LogLevel.PROTOCOL, "RESOLVE", LogStyle.DEFAULT)
                         }
                     }
-                    "WAIT", "WAIT_PROXY", "CONNECTING", "AUTH", "ASSIGN_IP", "ADD_ROUTES" -> Unit
+                    "WAIT_PROXY" -> {
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "WAIT_PROXY", LogStyle.DEFAULT)
+                    }
+                    "WAIT" -> {
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "WAIT", LogStyle.DEFAULT)
+                        if (activeRelayPort == null) {
+                            emitUniqueProtocolLog(LogLevel.PROTOCOL, "Connecting to: : ${server.name}", LogStyle.DEFAULT)
+                            emitUniqueProtocolLog(LogLevel.PROTOCOL, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
+                        }
+                    }
+                    "CONNECTING" -> {
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "CONNECTING", LogStyle.DEFAULT)
+                    }
+                    "AUTH", "ADD_ROUTES" -> Unit
                     "GET_CONFIG" -> {
                         if (!loggedSessionActive) {
                             loggedSessionActive = true
-                            onLog(LogLevel.PROTOCOL, "Session is ACTIVE", LogStyle.DEFAULT)
+                            emitUniqueProtocolLog(LogLevel.PROTOCOL, "Session is ACTIVE", LogStyle.DEFAULT)
                         }
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "GET_CONFIG", LogStyle.DEFAULT)
+                    }
+                    "ASSIGN_IP" -> {
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "ASSIGN_IP", LogStyle.DEFAULT)
                     }
                     "CONNECTED" -> {
                         if (!loggedSessionActive) {
                             loggedSessionActive = true
-                            onLog(LogLevel.PROTOCOL, "Session is ACTIVE", LogStyle.DEFAULT)
+                            emitUniqueProtocolLog(LogLevel.PROTOCOL, "Session is ACTIVE", LogStyle.DEFAULT)
                         }
-                        onLog(
-                            LogLevel.INFO,
-                            "Connected via tun AT NET VPN ready to use:)",
-                            LogStyle.SUCCESS_GREEN,
-                        )
+                        emitUniqueProtocolLog(LogLevel.INFO, "Connected via tun", LogStyle.DEFAULT)
+                        onLog(LogLevel.INFO, "CONNECTED", LogStyle.SUCCESS_GREEN)
                     }
                     "RECONNECTING" -> {
                         val suffix = if (detail.isNotBlank()) " ($detail)" else ""
@@ -351,7 +403,7 @@ class OpenVpnManagementEngine(
                     }
                     else -> {
                         val lineText = if (detail.isNotBlank()) "$stateName ($detail)" else stateName
-                        onLog(LogLevel.PROTOCOL, lineText, LogStyle.DEFAULT)
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, lineText, LogStyle.DEFAULT)
                     }
                 }
             }
@@ -360,10 +412,7 @@ class OpenVpnManagementEngine(
                 val parts = arg.split(",", limit = 4)
                 val levelFlag = parts.getOrNull(1).orEmpty()
                 val rawMsg = parts.getOrNull(3).orEmpty().trim()
-                if (rawMsg.isNotBlank() &&
-                    !rawMsg.startsWith("MANAGEMENT:") &&
-                    !rawMsg.startsWith("PROTECTFD:")
-                ) {
+                if (rawMsg.isNotBlank()) {
                     val lvl = when (levelFlag) {
                         "F", "N" -> LogLevel.ERROR
                         "W" -> LogLevel.WARN
@@ -377,9 +426,9 @@ class OpenVpnManagementEngine(
                     if (rawMsg.contains("PUSH_REQUEST")) {
                         if (!loggedSessionActive) {
                             loggedSessionActive = true
-                            onLog(LogLevel.PROTOCOL, "Session is ACTIVE", LogStyle.DEFAULT)
+                            emitUniqueProtocolLog(LogLevel.PROTOCOL, "Session is ACTIVE", LogStyle.DEFAULT)
                         }
-                        onLog(LogLevel.PROTOCOL, "Sending PUSH_REQUEST to server...", LogStyle.DEFAULT)
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "Sending PUSH_REQUEST to server...", LogStyle.DEFAULT)
                     }
                     val formatted = formatOpenVpnProtocolMessage(
                         msg = rawMsg,
@@ -387,7 +436,7 @@ class OpenVpnManagementEngine(
                         viaHttpProxy = activeRelayPort != null && tweak.setupMode.usesLocalHttpRelay(),
                     )
                     if (formatted.isNotBlank()) {
-                        onLog(lvl, formatted, style)
+                        emitUniqueProtocolLog(lvl, formatted, style)
                     }
                     val isFatal = rawMsg.contains("Options error:", ignoreCase = true) ||
                         rawMsg.contains("AUTH_FAILED", ignoreCase = true) ||
@@ -608,7 +657,9 @@ class OpenVpnManagementEngine(
             ParcelFileDescriptor.dup(fd).use { duped ->
                 val ok = vpnService.protect(duped.fd)
                 if (ok) {
-                    onLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+                    if (activeRelayPort == null) {
+                        emitUniqueProtocolLog(LogLevel.PROTOCOL, "Socket Protected!", LogStyle.DEFAULT)
+                    }
                 } else {
                     onLog(LogLevel.WARN, "OpenVPN VpnService.protect(${duped.fd}) returned false", LogStyle.WARNING)
                 }
@@ -663,31 +714,87 @@ class OpenVpnManagementEngine(
             return (match?.groupValues?.getOrNull(1) ?: raw).trim()
         }
 
+        private fun resolveAbiDisplayLabel(): String {
+            val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().lowercase()
+            return when {
+                primaryAbi.contains("arm64") -> "arm64 64-bit"
+                primaryAbi.contains("armeabi") -> "arm 32-bit"
+                primaryAbi.contains("x86_64") -> "x86_64 64-bit"
+                primaryAbi.contains("x86") -> "x86 32-bit"
+                else -> primaryAbi.ifBlank { "arm64 64-bit" }
+            }
+        }
+
         internal fun formatOpenVpnProtocolMessage(
             msg: String,
             targetPort: Int = 443,
             viaHttpProxy: Boolean = false,
-        ): String = when {
-            msg.startsWith("Control Channel:", ignoreCase = true) ->
-                "SSL Handshake: ${msg.substringAfter(':').trim()}"
-            msg.startsWith("Sending Peer Info:", ignoreCase = true) ||
-                msg.startsWith("PUSH_PEER_INFO:", ignoreCase = true) ->
-                "Peer Info: ${msg.substringAfter(':').trim()}"
-            msg.startsWith("Attempting to establish TCP connection with", ignoreCase = true) ->
-                if (viaHttpProxy) {
-                    "Connecting to [****************]:$targetPort (127.0.0.1) via TCPv4-via-HTTP"
-                } else {
-                    "Connecting to [****************]:$targetPort via TCPv4"
+        ): String {
+            val clean = msg.trim()
+            if (clean.isEmpty()) return ""
+            return when {
+                clean.startsWith("MANAGEMENT:", ignoreCase = true) ||
+                    clean.startsWith("PROTECTFD:", ignoreCase = true) ||
+                    clean.startsWith("OpenVPN 2.", ignoreCase = true) ||
+                    clean.startsWith("library versions:", ignoreCase = true) ||
+                    clean.startsWith("Expected Remote Options String", ignoreCase = true) ||
+                    clean.startsWith("Socket Buffers:", ignoreCase = true) ||
+                    clean.startsWith("TCP/UDP: Preserving", ignoreCase = true) ||
+                    clean.startsWith("Control Channel MTU parms", ignoreCase = true) ||
+                    clean.startsWith("Data Channel MTU parms", ignoreCase = true) ||
+                    clean.startsWith("Incoming Control Channel Encryption", ignoreCase = true) ||
+                    clean.startsWith("Outgoing Control Channel Encryption", ignoreCase = true) ||
+                    clean.startsWith("SENT CONTROL", ignoreCase = true) ||
+                    clean.startsWith("Initialization Sequence Completed", ignoreCase = true) ->
+                    ""
+                clean.startsWith("TCP connection established with", ignoreCase = true) ->
+                    if (viaHttpProxy) "" else clean.replace(Regex("\\[[^\\]]+\\]"), "[****************]")
+                clean.startsWith("Local Options String (VER=V4):", ignoreCase = true) -> {
+                    val raw = clean.substringAfter(':').trim().trim('\'')
+                    "Tunnel Options:$raw"
                 }
-            msg.startsWith("Connecting to ", ignoreCase = true) ->
-                msg.replace(Regex("\\[[^\\]]+\\]"), "[****************]")
-            msg.startsWith("Data Channel:", ignoreCase = true) ->
-                "PROTOCOL OPTIONS: ${msg.substringAfter(':').trim()}"
-            msg.startsWith("PUSH: Received control message:", ignoreCase = true) ->
-                "OPTIONS: ${msg.substringAfter("Received control message:").trim()}"
-            msg.startsWith("OPTIONS IMPORT:", ignoreCase = true) ->
-                "OPTIONS: ${msg.substringAfter(':').trim()}"
-            else -> msg
+                clean.startsWith("Control Channel:", ignoreCase = true) ->
+                    "TLS Handshake: ${clean.substringAfter(':').trim()}"
+                clean.startsWith("Sending Peer Info:", ignoreCase = true) ||
+                    clean.startsWith("PUSH_PEER_INFO:", ignoreCase = true) ->
+                    "Sending Peer Info: ${clean.substringAfter(':').trim()}"
+                clean.startsWith("Attempting to establish TCP connection with", ignoreCase = true) ->
+                    if (viaHttpProxy) {
+                        ""
+                    } else {
+                        "Connecting to [****************]:$targetPort via TCPv4"
+                    }
+                clean.startsWith("Connecting to ", ignoreCase = true) ->
+                    if (viaHttpProxy && clean.contains("127.0.0.1")) {
+                        ""
+                    } else {
+                        clean.replace(Regex("\\[[^\\]]+\\]"), "[****************]")
+                    }
+                clean.startsWith("Data Channel:", ignoreCase = true) ->
+                    "PROTOCOL OPTIONS: ${clean.substringAfter(':').trim()}"
+                clean.startsWith("PUSH: Received control message:", ignoreCase = true) ->
+                    formatPushReplyOptions(clean.substringAfter("Received control message:").trim())
+                clean.startsWith("OPTIONS IMPORT:", ignoreCase = true) ->
+                    "OPTIONS: ${clean.substringAfter(':').trim()}"
+                else -> clean
+            }
+        }
+
+        internal fun formatPushReplyOptions(rawPayload: String): String {
+            val stripped = rawPayload.trim().trim('\'')
+            if (!stripped.startsWith("PUSH_REPLY", ignoreCase = true)) {
+                return "OPTIONS: $stripped"
+            }
+            val directives = stripped.split(',')
+                .drop(1)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (directives.isEmpty()) return "OPTIONS: $stripped"
+            val formatted = directives.mapIndexed { idx, item ->
+                val tokens = item.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ") { "[$it]" }
+                "$idx $tokens"
+            }.joinToString(" ")
+            return "OPTIONS: $formatted"
         }
 
         fun escapeOpenVpnToken(raw: String): String {

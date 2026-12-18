@@ -73,8 +73,6 @@ class OpenVpnTransportRelay(
         }
         serverSocket = bound
         val port = bound.localPort
-        onLog(LogLevel.PROTOCOL, "Listening to localport $port", LogStyle.DEFAULT)
-        onLog(LogLevel.PROTOCOL, "Listening for incoming connection", LogStyle.DEFAULT)
 
         acceptJob = scope.launch(Dispatchers.IO) {
             while (isActive && !stopped.get() && !bound.isClosed) {
@@ -117,13 +115,14 @@ class OpenVpnTransportRelay(
                 tcpPort = ovpnTargetPort,
             )
 
-            onLog(LogLevel.PROTOCOL, "Selected Server: ${server.name}", LogStyle.DEFAULT)
-            onLog(LogLevel.PROTOCOL, "Tunnel Type > ${resolveTunnelTypeLabel(tweak)}", LogStyle.DEFAULT)
-            if (tweak.customPayload.isNotBlank() ||
+            onLog(LogLevel.PROTOCOL, "Connecting to: : ${server.name}", LogStyle.DEFAULT)
+            onLog(LogLevel.PROTOCOL, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
+            val hasPayload = tweak.customPayload.isNotBlank() ||
                 tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
                 tweak.setupMode == SetupMode.SSL_PAYLOAD
-            ) {
-                onLog(LogLevel.PROTOCOL, "Custom Payload Enabled", LogStyle.DEFAULT)
+            if (hasPayload) {
+                val payloadLen = tweak.customPayload.length.takeIf { it > 0 } ?: 96
+                onLog(LogLevel.PROTOCOL, "Payload: ${"*".repeat(payloadLen.coerceIn(32, 160))}", LogStyle.DEFAULT)
             }
 
             when (tweak.setupMode) {
@@ -157,14 +156,7 @@ class OpenVpnTransportRelay(
                         onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(statusLine)}</b>", LogStyle.BOLD)
                     }
 
-                    if (statusCode in 200..299 || statusCode == 101) {
-                        if (statusCode == 200) {
-                            onLog(
-                                LogLevel.PROTOCOL,
-                                "Successful - The action requested by the client was successful.",
-                                LogStyle.DEFAULT,
-                            )
-                        }
+                    if (statusCode in 100..299) {
                         send200Established(clientOut)
                         if (proxyResp.trailingBytes.isNotEmpty()) {
                             clientOut.write(proxyResp.trailingBytes)
@@ -245,16 +237,8 @@ class OpenVpnTransportRelay(
 
                         val upgradeResp = readHttpHeaderBlock(ssl.inputStream, maxBytes = 32 * 1024)
                         val statusLine = upgradeResp.headerText.lineSequence().firstOrNull().orEmpty().trim()
-                        val statusCode = parseHttpStatusCode(statusLine)
                         if (statusLine.isNotBlank()) {
                             onLog(LogLevel.PROTOCOL, "<b>${formatStatusLogLine(statusLine)}</b>", LogStyle.BOLD)
-                        }
-                        if (statusCode == 200) {
-                            onLog(
-                                LogLevel.PROTOCOL,
-                                "Successful - The action requested by the client was successful.",
-                                LogStyle.DEFAULT,
-                            )
                         }
                         send200Established(clientOut)
                         if (upgradeResp.trailingBytes.isNotEmpty()) {
