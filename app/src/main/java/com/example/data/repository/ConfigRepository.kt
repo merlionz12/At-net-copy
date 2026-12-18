@@ -337,6 +337,9 @@ class ConfigRepository(private val context: Context) {
             .put("v2rayAddress", t.v2rayAddress)
             .put("v2rayPort", t.v2rayPort)
             .put("bugDns", t.bugDns)
+            .put("udpUpMbps", t.udpUpMbps ?: -1)
+            .put("udpDownMbps", t.udpDownMbps ?: -1)
+            .put("udpRecvWindowConn", t.udpRecvWindowConn ?: -1L)
 
     private fun parseTweaksJson(raw: String): List<TweakProfile> {
         val arr = JSONArray(raw)
@@ -387,6 +390,9 @@ class ConfigRepository(private val context: Context) {
                 v2rayAddress = o.optString("v2rayAddress", "[host]"),
                 v2rayPort = o.optInt("v2rayPort", 443),
                 bugDns = o.optString("bugDns"),
+                udpUpMbps = o.optInt("udpUpMbps", -1).takeIf { it > 0 },
+                udpDownMbps = o.optInt("udpDownMbps", -1).takeIf { it > 0 },
+                udpRecvWindowConn = o.optLong("udpRecvWindowConn", -1L).takeIf { it > 0L },
             )
         }
         return list

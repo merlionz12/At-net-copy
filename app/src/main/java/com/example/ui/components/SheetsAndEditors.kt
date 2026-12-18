@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,6 +27,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
@@ -50,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -57,6 +62,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -85,6 +91,8 @@ import com.example.data.model.TweakProfile
 import com.example.data.repository.AppPreferences
 import com.example.ui.InstalledAppItem
 import com.example.ui.theme.DarkInkPrimary
+import com.example.ui.theme.DarkInkSecondary
+import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
 import com.example.vpn.LogStyle
@@ -100,14 +108,21 @@ fun ServerSelectorSheet(
     isProbing: Boolean,
     initialProtocolFilter: ProtocolType?,
     allowedProtocols: Set<ProtocolType> = ProtocolType.entries.toSet(),
+    initialStartOnAddTab: Boolean = false,
     onSelect: (ServerProfile) -> Unit,
+    onSaveServer: (ServerProfile) -> Unit,
+    onPreviewXray: (String) -> Result<String>,
     onDeleteCustom: (String) -> Unit,
     onProbeAll: () -> Unit,
-    onOpenCustomEditor: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val lockedProtocol = remember(allowedProtocols) { allowedProtocols.singleOrNull() }
+    var activeTab by remember(initialStartOnAddTab) {
+        mutableStateOf(if (initialStartOnAddTab) 1 else 0)
+    }
+    var editingServer by remember { mutableStateOf<ServerProfile?>(null) }
+
     var protocolFilter by remember(initialProtocolFilter, allowedProtocols) {
         mutableStateOf(
             when {
@@ -136,6 +151,13 @@ fun ServerSelectorSheet(
         }
     }
 
+    if (activeTab == 1) {
+        BackHandler {
+            editingServer = null
+            activeTab = 0
+        }
+    }
+
     MyApplicationTheme(darkTheme = true) {
         ModalBottomSheet(
             onDismissRequest = onDismiss,
@@ -144,175 +166,278 @@ fun ServerSelectorSheet(
             contentColor = DarkInkPrimary,
             tonalElevation = 0.dp,
         ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp),
             ) {
-                Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
                     Text(
-                        text = if (lockedProtocol != null) {
-                            "Select ${lockedProtocol.badgeLabel} Server"
-                        } else {
-                            "Select VPN Server"
-                        },
+                        text = "Servers & Protocol Profiles",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
+                        color = DarkInkPrimary,
                     )
-                    Text(
-                        text = when {
-                            compatibleServers.isEmpty() && lockedProtocol != null ->
-                                "No ${lockedProtocol.badgeLabel} servers configured"
-                            compatibleServers.isEmpty() ->
-                                "No custom servers configured"
-                            lockedProtocol != null ->
-                                "${compatibleServers.size} ${lockedProtocol.badgeLabel} server${if (compatibleServers.size == 1) "" else "s"}"
-                            else ->
-                                "${compatibleServers.size} custom server${if (compatibleServers.size == 1) "" else "s"}"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    IconButton(
-                        onClick = onProbeAll,
-                        modifier = Modifier.testTag("probe_latencies_button"),
-                    ) {
-                        if (isProbing) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Rounded.Speed, contentDescription = "Test Server Latency")
+                    if (activeTab == 0) {
+                        IconButton(
+                            onClick = onProbeAll,
+                            modifier = Modifier.testTag("probe_latencies_button"),
+                        ) {
+                            if (isProbing) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Rounded.Speed, contentDescription = "Test Server Latency")
+                            }
                         }
                     }
-                    Button(
-                        onClick = onOpenCustomEditor,
-                        modifier = Modifier.testTag("add_custom_server_button"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Custom")
-                    }
                 }
-            }
 
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search server name or country...") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("server_search_input"),
-                shape = RoundedCornerShape(14.dp),
-            )
+                Spacer(Modifier.height(10.dp))
 
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (lockedProtocol != null) {
-                    FilterChip(
-                        selected = true,
-                        onClick = {},
-                        label = { Text("${lockedProtocol.badgeLabel} Only (Payload Setup)") },
-                        modifier = Modifier.testTag("filter_proto_${lockedProtocol.name.lowercase()}"),
-                    )
-                } else {
-                    FilterChip(
-                        selected = protocolFilter == null,
-                        onClick = { protocolFilter = null },
-                        label = { Text("All") },
-                        modifier = Modifier.testTag("filter_proto_all"),
-                    )
-                    ProtocolType.entries
-                        .filter { it in allowedProtocols }
-                        .forEach { proto ->
-                            FilterChip(
-                                selected = protocolFilter == proto,
-                                onClick = { protocolFilter = if (protocolFilter == proto) null else proto },
-                                label = { Text(proto.badgeLabel) },
-                                modifier = Modifier.testTag("filter_proto_${proto.name.lowercase()}"),
+                // 2-Tab Bar matching Screenshot 1: Saved (N) | Add/Edit Server
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    val savedSelected = activeTab == 0
+                    val formSelected = activeTab == 1
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .background(if (savedSelected) Color(0xFF1E2D22) else Color.Transparent)
+                            .clickable {
+                                editingServer = null
+                                activeTab = 0
+                            }
+                            .testTag("servers_tab_saved"),
+                    ) {
+                        Text(
+                            text = "Saved (${compatibleServers.size})",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (savedSelected) EmeraldBright else DarkInkSecondary,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(vertical = 12.dp),
+                        )
+                        if (savedSelected) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(2.5.dp)
+                                    .background(EmeraldBright),
                             )
                         }
-                }
-            }
+                    }
 
-            Spacer(Modifier.height(8.dp))
-            if (filtered.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .background(if (formSelected) Color(0xFF1E2D22) else Color.Transparent)
+                            .clickable {
+                                activeTab = 1
+                            }
+                            .testTag("servers_tab_form"),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Dns,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(36.dp),
-                        )
                         Text(
-                            text = when {
-                                compatibleServers.isEmpty() && lockedProtocol != null ->
-                                    "No ${lockedProtocol.badgeLabel} servers added yet"
-                                compatibleServers.isEmpty() ->
-                                    "No custom servers added yet"
-                                else ->
-                                    "No servers match the filter"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
+                            text = if (editingServer != null) "Edit Server" else "Add Server",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (formSelected) EmeraldBright else DarkInkSecondary,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(vertical = 12.dp),
                         )
-                        if (compatibleServers.isEmpty()) {
-                            Button(onClick = onOpenCustomEditor) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
+                        if (formSelected) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(2.5.dp)
+                                    .background(EmeraldBright),
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = DarkDialogBorder)
+
+                Spacer(Modifier.height(10.dp))
+
+                if (activeTab == 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Search server name or country...") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("server_search_input"),
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                        Button(
+                            onClick = {
+                                editingServer = null
+                                activeTab = 1
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("add_custom_server_button"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add")
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (lockedProtocol != null) {
+                            FilterChip(
+                                selected = true,
+                                onClick = {},
+                                label = { Text("${lockedProtocol.badgeLabel} Only (Payload Setup)") },
+                                modifier = Modifier.testTag("filter_proto_${lockedProtocol.name.lowercase()}"),
+                            )
+                        } else {
+                            FilterChip(
+                                selected = protocolFilter == null,
+                                onClick = { protocolFilter = null },
+                                label = { Text("All") },
+                                modifier = Modifier.testTag("filter_proto_all"),
+                            )
+                            ProtocolType.entries
+                                .filter { it in allowedProtocols }
+                                .forEach { proto ->
+                                    FilterChip(
+                                        selected = protocolFilter == proto,
+                                        onClick = { protocolFilter = if (protocolFilter == proto) null else proto },
+                                        label = { Text(proto.badgeLabel) },
+                                        modifier = Modifier.testTag("filter_proto_${proto.name.lowercase()}"),
+                                    )
+                                }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    if (filtered.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(320.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Dns,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(36.dp),
+                                )
                                 Text(
-                                    if (lockedProtocol != null) {
-                                        "Add ${lockedProtocol.badgeLabel} Server"
+                                    text = when {
+                                        compatibleServers.isEmpty() && lockedProtocol != null ->
+                                            "No ${lockedProtocol.badgeLabel} servers added yet"
+                                        compatibleServers.isEmpty() ->
+                                            "No custom servers added yet"
+                                        else ->
+                                            "No servers match the filter"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                if (compatibleServers.isEmpty()) {
+                                    Button(
+                                        onClick = {
+                                            editingServer = null
+                                            activeTab = 1
+                                        },
+                                    ) {
+                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            if (lockedProtocol != null) {
+                                                "Add ${lockedProtocol.badgeLabel} Server"
+                                            } else {
+                                                "Add Custom Server"
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(390.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                        ) {
+                            items(filtered, key = { it.id }) { server ->
+                                val isSelected = server.id == selectedServerId
+                                val ping = latencies[server.id]
+                                ServerRowCard(
+                                    server = server,
+                                    isSelected = isSelected,
+                                    pingMs = ping,
+                                    onClick = { onSelect(server) },
+                                    onEdit = if (server.isCustom && !server.isAutoSelect) {
+                                        {
+                                            editingServer = server
+                                            activeTab = 1
+                                        }
                                     } else {
-                                        "Add Custom Server"
+                                        null
+                                    },
+                                    onDelete = if (server.isCustom && !server.isAutoSelect) {
+                                        { onDeleteCustom(server.id) }
+                                    } else {
+                                        null
                                     },
                                 )
                             }
                         }
                     }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(420.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                ) {
-                    items(filtered, key = { it.id }) { server ->
-                        val isSelected = server.id == selectedServerId
-                        val ping = latencies[server.id]
-                        ServerRowCard(
-                            server = server,
-                            isSelected = isSelected,
-                            pingMs = ping,
-                            onClick = { onSelect(server) },
-                            onDelete = if (server.isCustom && !server.isAutoSelect) {
-                                { onDeleteCustom(server.id) }
-                            } else {
-                                null
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 20.dp),
+                    ) {
+                        ServerSetupForm(
+                            editingServer = editingServer,
+                            initialProtocol = editingServer?.protocol
+                                ?: lockedProtocol
+                                ?: initialProtocolFilter
+                                ?: allowedProtocols.firstOrNull()
+                                ?: ProtocolType.OPENVPN,
+                            lockedProtocols = if (lockedProtocol != null) setOf(lockedProtocol) else null,
+                            onPreviewXray = onPreviewXray,
+                            onSave = { saved ->
+                                onSaveServer(saved)
+                                editingServer = null
+                                activeTab = 0
                             },
                         )
                     }
@@ -321,7 +446,6 @@ fun ServerSelectorSheet(
         }
     }
 }
-}
 
 @Composable
 private fun ServerRowCard(
@@ -329,6 +453,7 @@ private fun ServerRowCard(
     isSelected: Boolean,
     pingMs: Long?,
     onClick: () -> Unit,
+    onEdit: (() -> Unit)?,
     onDelete: (() -> Unit)?,
 ) {
     Card(
@@ -350,7 +475,7 @@ private fun ServerRowCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -403,7 +528,7 @@ private fun ServerRowCard(
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.padding(end = 6.dp),
+                    modifier = Modifier.padding(end = 4.dp),
                 ) {
                     Text(
                         text = "${pingMs}ms",
@@ -414,8 +539,23 @@ private fun ServerRowCard(
                     )
                 }
             }
+            if (onEdit != null) {
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier.testTag("edit_server_${server.id}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Edit Custom Server",
+                        tint = EmeraldBright,
+                    )
+                }
+            }
             if (onDelete != null) {
-                IconButton(onClick = onDelete) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("delete_server_${server.id}"),
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Delete,
                         contentDescription = "Delete Custom Server",
@@ -427,6 +567,7 @@ private fun ServerRowCard(
                     imageVector = Icons.Rounded.CheckCircle,
                     contentDescription = "Selected Server",
                     tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(end = 8.dp),
                 )
             }
         }
@@ -439,17 +580,29 @@ fun TweakSelectorSheet(
     tweaks: List<TweakProfile>,
     selectedTweakId: String,
     activeProtocol: ProtocolType,
+    initialStartOnCustomSetup: Boolean = false,
     onSelect: (TweakProfile) -> Unit,
+    onSaveTweak: (TweakProfile) -> Unit,
     onDeleteCustom: (String) -> Unit,
-    onOpenCustomTweak: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var isCustomSetupMode by remember(initialStartOnCustomSetup) {
+        mutableStateOf(initialStartOnCustomSetup)
+    }
+    var editingTweak by remember { mutableStateOf<TweakProfile?>(null) }
     var networkFilter by remember { mutableStateOf<String?>(null) }
     val tags = remember(tweaks) { tweaks.map { it.networkTag }.distinct() }
 
     val filtered = remember(tweaks, networkFilter) {
         tweaks.filter { networkFilter == null || it.networkTag == networkFilter }
+    }
+
+    if (isCustomSetupMode) {
+        BackHandler {
+            editingTweak = null
+            isCustomSetupMode = false
+        }
     }
 
     MyApplicationTheme(darkTheme = true) {
@@ -460,170 +613,250 @@ fun TweakSelectorSheet(
             contentColor = DarkInkPrimary,
             tonalElevation = 0.dp,
         ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column {
-                    Text(
-                        text = "Network Tweaks & Payloads",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Active protocol: ${activeProtocol.badgeLabel}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Button(
-                    onClick = onOpenCustomTweak,
-                    modifier = Modifier.testTag("add_custom_tweak_button"),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Payload")
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp),
             ) {
-                FilterChip(
-                    selected = networkFilter == null,
-                    onClick = { networkFilter = null },
-                    label = { Text("All Networks") },
-                )
-                tags.forEach { tag ->
-                    FilterChip(
-                        selected = networkFilter == tag,
-                        onClick = { networkFilter = if (networkFilter == tag) null else tag },
-                        label = { Text(tag) },
+                if (isCustomSetupMode) {
+                    Text(
+                        text = "Custom Setup • Payload / Tweaks",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = DarkInkPrimary,
                     )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-            if (filtered.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            editingTweak = null
+                            isCustomSetupMode = false
+                        },
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, Color(0xFF3A4E41)),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("tweak_back_to_list_button"),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Tune,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(36.dp),
-                        )
                         Text(
-                            text = if (tweaks.isEmpty()) {
-                                "No custom payloads or tweaks added yet"
-                            } else {
-                                "No tweaks match the filter"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "Back to List",
+                            color = EmeraldBright,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
                         )
-                        if (tweaks.isEmpty()) {
-                            Button(onClick = onOpenCustomTweak) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Add Custom Payload")
-                            }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 20.dp),
+                    ) {
+                        TweakSetupForm(
+                            editingTweak = editingTweak,
+                            initialProtocol = editingTweak?.targetProtocol ?: activeProtocol,
+                            onSave = { saved ->
+                                onSaveTweak(saved)
+                                editingTweak = null
+                                isCustomSetupMode = false
+                            },
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column {
+                            Text(
+                                text = "Network Tweaks & Payloads",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Active protocol: ${activeProtocol.badgeLabel}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                editingTweak = null
+                                isCustomSetupMode = true
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("add_custom_tweak_button"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Payload")
                         }
                     }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(400.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                ) {
-                    items(filtered, key = { it.id }) { tweak ->
-                        val isSelected = tweak.id == selectedTweakId
-                        val compatible = activeProtocol in tweak.compatibleProtocols()
-                        Card(
+
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = networkFilter == null,
+                            onClick = { networkFilter = null },
+                            label = { Text("All Networks") },
+                        )
+                        tags.forEach { tag ->
+                            FilterChip(
+                                selected = networkFilter == tag,
+                                onClick = { networkFilter = if (networkFilter == tag) null else tag },
+                                label = { Text(tag) },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    if (filtered.isEmpty()) {
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .clickable { onSelect(tweak) }
-                                .testTag("tweak_item_${tweak.id}"),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (isSelected) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                                },
-                            ),
-                            border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                                .height(340.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Tune,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(36.dp),
                                 )
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = tweak.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = buildString {
-                                            append(tweak.tweakInfo.ifBlank { tweak.networkTag })
-                                            append(" • ")
-                                            append(tweak.tunnelType.ifBlank { tweak.setupMode.displayName })
-                                            if (tweak.isSslMode()) append(" • ${tweak.tlsVersion}")
-                                            if (!compatible && !tweak.isV2rayTweak()) append(" (Switches best node)")
+                                Text(
+                                    text = if (tweaks.isEmpty()) {
+                                        "No custom payloads or tweaks added yet"
+                                    } else {
+                                        "No tweaks match the filter"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                if (tweaks.isEmpty()) {
+                                    Button(
+                                        onClick = {
+                                            editingTweak = null
+                                            isCustomSetupMode = true
                                         },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                if (tweak.isCustom) {
-                                    IconButton(onClick = { onDeleteCustom(tweak.id) }) {
-                                        Icon(
-                                            Icons.Rounded.Delete,
-                                            contentDescription = "Delete Custom Tweak",
-                                            tint = MaterialTheme.colorScheme.error,
-                                        )
+                                    ) {
+                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Add Custom Payload")
                                     }
-                                } else if (isSelected) {
-                                    Icon(
-                                        Icons.Rounded.CheckCircle,
-                                        contentDescription = "Selected Tweak",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(400.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                        ) {
+                            items(filtered, key = { it.id }) { tweak ->
+                                val isSelected = tweak.id == selectedTweakId
+                                val compatible = activeProtocol in tweak.compatibleProtocols()
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable { onSelect(tweak) }
+                                        .testTag("tweak_item_${tweak.id}"),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (isSelected) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                        },
+                                    ),
+                                    border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Tune,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = tweak.name,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append(tweak.tweakInfo.ifBlank { tweak.networkTag })
+                                                    append(" • ")
+                                                    append(tweak.tunnelType.ifBlank { tweak.setupMode.displayName })
+                                                    if (tweak.udpUpMbps != null && tweak.udpDownMbps != null) {
+                                                        append(" • ${tweak.udpUpMbps}/${tweak.udpDownMbps} Mbps")
+                                                    } else if (tweak.isSslMode()) {
+                                                        append(" • ${tweak.tlsVersion}")
+                                                    }
+                                                    if (!compatible && !tweak.isV2rayTweak()) append(" (Switches best node)")
+                                                },
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (tweak.isCustom) {
+                                            IconButton(
+                                                onClick = {
+                                                    editingTweak = tweak
+                                                    isCustomSetupMode = true
+                                                },
+                                                modifier = Modifier.testTag("edit_tweak_${tweak.id}"),
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Edit,
+                                                    contentDescription = "Edit Custom Tweak",
+                                                    tint = EmeraldBright,
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onDeleteCustom(tweak.id) },
+                                                modifier = Modifier.testTag("delete_tweak_${tweak.id}"),
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Delete,
+                                                    contentDescription = "Delete Custom Tweak",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                )
+                                            }
+                                        } else if (isSelected) {
+                                            Icon(
+                                                Icons.Rounded.CheckCircle,
+                                                contentDescription = "Selected Tweak",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(end = 8.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -632,7 +865,6 @@ fun TweakSelectorSheet(
             }
         }
     }
-}
 }
 
 @Composable

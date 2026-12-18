@@ -1122,4 +1122,65 @@ class ExampleUnitTest {
                 is com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.FatalError,
         )
     }
+
+    @Test
+    fun serverProfile_andUdpHysteriaEngine_parsePortRangesAndEnDashAndUdpPreset() {
+        val hy2Hyphen = ServerProfile(
+            id = "srv_hy2_hyphen",
+            name = "UDP TEST HYSTERIA",
+            countryCode = "SG",
+            protocol = ProtocolType.HYSTERIA2,
+            host = "fudp1.focusapps.site:20000-50000",
+            port = 443,
+            udpPort = 443,
+            portHoppingRange = "",
+        )
+        val detailedHyphen = hy2Hyphen.parseHostCandidatesDetailed()
+        assertEquals(1, detailedHyphen.size)
+        assertEquals("fudp1.focusapps.site", detailedHyphen[0].host)
+        assertEquals(20000, detailedHyphen[0].port)
+        assertEquals("20000-50000", detailedHyphen[0].portRange)
+
+        val selectedHyphen = hy2Hyphen.withSelectedHostCandidate(0)
+        assertEquals("fudp1.focusapps.site", selectedHyphen.host)
+        assertEquals(20000, selectedHyphen.udpPort)
+        assertEquals(20000, selectedHyphen.port)
+        assertEquals("20000-50000", selectedHyphen.portHoppingRange)
+
+        val hy2EnDash = hy2Hyphen.copy(host = "fudp1.focusapps.site:20000\u201350000")
+        val selectedEnDash = hy2EnDash.withSelectedHostCandidate(0)
+        assertEquals("fudp1.focusapps.site", selectedEnDash.host)
+        assertEquals(20000, selectedEnDash.udpPort)
+        assertEquals("20000-50000", selectedEnDash.portHoppingRange)
+
+        val multiRange = hy2Hyphen.copy(host = "f1.example.com:20000-30000~f2.example.com:40000-50000")
+        val detailedMulti = multiRange.parseHostCandidatesDetailed()
+        assertEquals(2, detailedMulti.size)
+        assertEquals("f1.example.com", detailedMulti[0].host)
+        assertEquals("20000-30000", detailedMulti[0].portRange)
+        assertEquals("f2.example.com", detailedMulti[1].host)
+        assertEquals("40000-50000", detailedMulti[1].portRange)
+
+        assertEquals(
+            "fudp1.focusapps.site" to "20000-50000",
+            com.example.vpn.UdpHysteriaEngine.parseEndpointParts("fudp1.focusapps.site:20000\u201350000", 443),
+        )
+
+        val udpPreset = TweakProfile(
+            id = "twk_udp_preset",
+            name = "UDP Fast 2/4",
+            networkTag = "Universal",
+            supportedProtocols = listOf(ProtocolType.HYSTERIA2),
+            setupMode = SetupMode.HYSTERIA_OBFS,
+            targetProtocol = ProtocolType.HYSTERIA2,
+            udpUpMbps = 2,
+            udpDownMbps = 4,
+            udpRecvWindowConn = 196608L,
+            isCustom = true,
+        )
+        assertEquals(2, udpPreset.udpUpMbps)
+        assertEquals(4, udpPreset.udpDownMbps)
+        assertEquals(196608L, udpPreset.udpRecvWindowConn)
+        assertEquals(setOf(ProtocolType.HYSTERIA2), udpPreset.compatibleProtocols())
+    }
 }

@@ -131,48 +131,77 @@ data class ServerProfile(
     val v2rayFullJson: String = "",
 ) {
     fun parseHostCandidates(): List<Pair<String, Int?>> {
+        return parseHostCandidatesDetailed().map { it.host to it.port }
+    }
+
+    data class HostCandidate(
+        val host: String,
+        val port: Int? = null,
+        val portRange: String? = null,
+    )
+
+    fun parseHostCandidatesDetailed(): List<HostCandidate> {
         val raw = host.trim()
         if (raw.isBlank()) return emptyList()
         return raw.split('~')
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .map { token ->
+                val normalizedToken = token.replace('\u2013', '-').replace('\u2014', '-')
                 when {
-                    token.startsWith("[") -> {
-                        val close = token.indexOf(']')
+                    normalizedToken.startsWith("[") -> {
+                        val close = normalizedToken.indexOf(']')
                         if (close > 0) {
-                            val h = token.substring(1, close).trim()
-                            val rest = token.substring(close + 1).trim()
-                            val p = if (rest.startsWith(":")) rest.substring(1).toIntOrNull() else null
-                            h to p
+                            val h = normalizedToken.substring(1, close).trim()
+                            val rest = normalizedToken.substring(close + 1).trim()
+                            val afterColon = if (rest.startsWith(":")) rest.substring(1).trim() else ""
+                            parsePortOrRange(h, afterColon)
                         } else {
-                            token to null
+                            HostCandidate(normalizedToken)
                         }
                     }
-                    token.count { it == ':' } == 1 -> {
-                        val h = token.substringBefore(':').trim()
-                        val p = token.substringAfter(':').trim().toIntOrNull()
-                        if (p != null && p in 1..65535 && h.isNotBlank()) h to p else token to null
+                    normalizedToken.count { it == ':' } == 1 -> {
+                        val h = normalizedToken.substringBefore(':').trim()
+                        val afterColon = normalizedToken.substringAfter(':').trim()
+                        if (h.isNotBlank()) parsePortOrRange(h, afterColon) else HostCandidate(normalizedToken)
                     }
-                    else -> token to null
+                    else -> HostCandidate(normalizedToken)
                 }
             }
-            .filter { it.first.isNotBlank() }
+            .filter { it.host.isNotBlank() }
+    }
+
+    private fun parsePortOrRange(h: String, suffix: String): HostCandidate {
+        val singlePort = suffix.toIntOrNull()
+        if (singlePort != null && singlePort in 1..65535) {
+            return HostCandidate(host = h, port = singlePort)
+        }
+        if (PORT_RANGE_REGEX.matches(suffix)) {
+            val startPort = suffix.substringBefore('-').toIntOrNull()?.takeIf { it in 1..65535 }
+            return HostCandidate(host = h, port = startPort, portRange = suffix)
+        }
+        return HostCandidate(host = h)
     }
 
     fun hasMultipleHosts(): Boolean = parseHostCandidates().size > 1
 
     fun withSelectedHostCandidate(index: Int): ServerProfile {
-        val candidates = parseHostCandidates()
+        val candidates = parseHostCandidatesDetailed()
         if (candidates.isEmpty()) return this
         val safeIndex = ((index % candidates.size) + candidates.size) % candidates.size
-        val (chosenHost, chosenPort) = candidates[safeIndex]
+        val chosen = candidates[safeIndex]
         return copy(
-            host = chosenHost,
-            port = chosenPort ?: port,
-            tcpPort = chosenPort ?: tcpPort,
-            sslPort = chosenPort ?: sslPort,
+            host = chosen.host,
+            port = chosen.port ?: port,
+            tcpPort = chosen.port ?: tcpPort,
+            sslPort = chosen.port ?: sslPort,
+            udpPort = chosen.port ?: udpPort,
+            portHoppingRange = chosen.portRange ?: portHoppingRange,
         )
+    }
+
+    companion object {
+        private val PORT_RANGE_REGEX = Regex("^\\d{1,5}-\\d{1,5}$")
     }
 }
 
@@ -206,6 +235,10 @@ data class TweakProfile(
     val v2rayAddress: String = "[host]",
     val v2rayPort: Int = 443,
     val bugDns: String = "",
+    // UDP Hysteria tuning overrides
+    val udpUpMbps: Int? = null,
+    val udpDownMbps: Int? = null,
+    val udpRecvWindowConn: Long? = null,
 ) {
     fun isV2rayTweak(): Boolean =
         setupMode == SetupMode.V2RAY_SNI_OVERRIDE ||

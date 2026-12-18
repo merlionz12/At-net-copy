@@ -313,6 +313,8 @@ class UdpHysteriaEngine(
 
         fun parseEndpointParts(rawEndpoint: String, defaultPort: Int): Pair<String, String> {
             val trimmed = rawEndpoint.trim()
+                .replace('\u2013', '-')
+                .replace('\u2014', '-')
             if (trimmed.isBlank()) return "" to defaultPort.toString()
             if (trimmed.startsWith("[")) {
                 val close = trimmed.indexOf(']')
@@ -361,15 +363,16 @@ class UdpHysteriaEngine(
         }
 
         private fun resolveRawHostForDns(server: ServerProfile): String {
+            val fallbackPort = server.udpPort.takeIf { it > 0 } ?: server.port.takeIf { it > 0 } ?: 443
             val rawJson = server.udpConfigJson.trim()
             if (rawJson.isNotBlank()) {
                 val fromJson = runCatching {
                     val jo = JSONObject(rawJson)
-                    parseEndpointParts(jo.optString("server"), server.udpPort.takeIf { it > 0 } ?: 443).first
+                    parseEndpointParts(jo.optString("server"), fallbackPort).first
                 }.getOrNull()
                 if (!fromJson.isNullOrBlank()) return fromJson
             }
-            return server.host.trim()
+            return parseEndpointParts(server.host.trim(), fallbackPort).first
         }
 
         /**
@@ -399,23 +402,30 @@ class UdpHysteriaEngine(
                 }
             }
 
-            val effectivePort = when {
+            val fallbackPort = when {
                 server.udpPort > 0 -> server.udpPort
                 server.port > 0 -> server.port
                 else -> 443
             }
-            val origHost = server.host.trim()
-            val dialHost = resolvedServerIpv4?.takeIf { it.isNotBlank() } ?: origHost
+            val rawHostInput = server.host.trim()
+            val (parsedHost, parsedPortOrRange) = parseEndpointParts(rawHostInput, fallbackPort)
+            val normalizedHopRange = server.portHoppingRange
+                .trim()
+                .replace('\u2013', '-')
+                .replace('\u2014', '-')
+            val effectivePortOrRange = when {
+                rawHostInput.contains(':') && parsedPortOrRange.isNotBlank() -> parsedPortOrRange
+                normalizedHopRange.isNotBlank() -> normalizedHopRange
+                else -> fallbackPort.toString()
+            }
+
+            val dialHost = resolvedServerIpv4?.takeIf { it.isNotBlank() } ?: parsedHost
             val formattedDialHost = if (dialHost.contains(':') && !dialHost.startsWith("[")) {
                 "[$dialHost]"
             } else {
                 dialHost
             }
-            val serverEndpoint = if (server.portHoppingRange.isNotBlank()) {
-                "$formattedDialHost:${server.portHoppingRange.trim()}"
-            } else {
-                "$formattedDialHost:$effectivePort"
-            }
+            val serverEndpoint = "$formattedDialHost:$effectivePortOrRange"
 
             val effectiveAuth = when {
                 server.username.isNotBlank() && server.password.isNotBlank() && !server.password.contains(":") ->
@@ -423,7 +433,19 @@ class UdpHysteriaEngine(
                 server.password.isNotBlank() -> server.password
                 else -> server.username
             }
-            val effectiveSni = tweak.sniHost.trim().ifBlank { origHost }
+            val effectiveSni = tweak.sniHost.trim().ifBlank { parsedHost }
+            val effectiveUpMbps = (tweak.udpUpMbps?.takeIf { it > 0 } ?: server.upMbps).coerceAtLeast(1)
+            val effectiveDownMbps = (tweak.udpDownMbps?.takeIf { it > 0 } ?: server.downMbps).coerceAtLeast(1)
+            val recvConn = tweak.udpRecvWindowConn?.takeIf { it > 0L }
+
+            val quicObj = JSONObject()
+                .put("maxIdleTimeout", "30s")
+                .put("keepAlivePeriod", "10s")
+                .put("disablePathMTUDiscovery", server.disableMtuDiscovery)
+            if (recvConn != null) {
+                quicObj.put("initConnReceiveWindow", recvConn)
+                quicObj.put("maxConnReceiveWindow", (recvConn * 2L).coerceAtLeast(recvConn))
+            }
 
             val root = JSONObject()
                 .put("server", serverEndpoint)
@@ -432,8 +454,8 @@ class UdpHysteriaEngine(
                 .put(
                     "bandwidth",
                     JSONObject()
-                        .put("up", "${server.upMbps.coerceAtLeast(1)} mbps")
-                        .put("down", "${server.downMbps.coerceAtLeast(1)} mbps"),
+                        .put("up", "$effectiveUpMbps mbps")
+                        .put("down", "$effectiveDownMbps mbps"),
                 )
                 .put(
                     "tls",
@@ -447,18 +469,12 @@ class UdpHysteriaEngine(
                         .put("listen", "127.0.0.1:$socksPort")
                         .put("disableUDP", disableUdp),
                 )
-                .put(
-                    "quic",
-                    JSONObject()
-                        .put("maxIdleTimeout", "30s")
-                        .put("keepAlivePeriod", "10s")
-                        .put("disablePathMTUDiscovery", server.disableMtuDiscovery),
-                )
+                .put("quic", quicObj)
 
             if (server.fastOpen) {
                 root.put("fastOpen", true)
             }
-            if (server.portHoppingRange.isNotBlank()) {
+            if (effectivePortOrRange.contains('-')) {
                 val hopSec = server.hopIntervalSeconds.coerceIn(5, 3600)
                 root.put(
                     "transport",
@@ -488,15 +504,21 @@ class UdpHysteriaEngine(
         ): JSONObject {
             val out = JSONObject(jo.toString())
             val fallbackPort = server.udpPort.takeIf { it > 0 } ?: server.port.takeIf { it > 0 } ?: 443
+            val rawHost = parseEndpointParts(server.host.trim(), fallbackPort).first
             val rawServerField = out.optString("server").trim().ifBlank {
-                if (server.portHoppingRange.isNotBlank()) {
-                    "${server.host}:${server.portHoppingRange}"
+                val normalizedHop = server.portHoppingRange.trim()
+                    .replace('\u2013', '-')
+                    .replace('\u2014', '-')
+                if (server.host.contains(':')) {
+                    server.host.trim()
+                } else if (normalizedHop.isNotBlank()) {
+                    "$rawHost:$normalizedHop"
                 } else {
-                    "${server.host}:$fallbackPort"
+                    "$rawHost:$fallbackPort"
                 }
             }
-            val (rawHost, portPart) = parseEndpointParts(rawServerField, fallbackPort)
-            val dialHost = resolvedServerIpv4?.takeIf { it.isNotBlank() } ?: rawHost
+            val (parsedJsonHost, portPart) = parseEndpointParts(rawServerField, fallbackPort)
+            val dialHost = resolvedServerIpv4?.takeIf { it.isNotBlank() } ?: parsedJsonHost
             val formattedDial = if (dialHost.contains(':') && !dialHost.startsWith("[")) "[$dialHost]" else dialHost
             out.put("server", "$formattedDial:$portPart")
 
@@ -509,15 +531,20 @@ class UdpHysteriaEngine(
             }
             out.remove("auth_str")
 
-            // Translate Hysteria v1 `up_mbps` / `down_mbps` -> `bandwidth`
-            if (!out.has("bandwidth")) {
-                val up = out.optInt("up_mbps", server.upMbps).coerceAtLeast(1)
-                val down = out.optInt("down_mbps", server.downMbps).coerceAtLeast(1)
+            // Translate Hysteria v1 `up_mbps` / `down_mbps` -> `bandwidth` and apply preset overrides
+            val existingBw = out.optJSONObject("bandwidth")
+            val jsonUp = existingBw?.optString("up")?.filter { it.isDigit() }?.toIntOrNull()
+                ?: out.optInt("up_mbps", server.upMbps)
+            val jsonDown = existingBw?.optString("down")?.filter { it.isDigit() }?.toIntOrNull()
+                ?: out.optInt("down_mbps", server.downMbps)
+            val finalUp = (tweak.udpUpMbps?.takeIf { it > 0 } ?: jsonUp).coerceAtLeast(1)
+            val finalDown = (tweak.udpDownMbps?.takeIf { it > 0 } ?: jsonDown).coerceAtLeast(1)
+            if (!out.has("bandwidth") || tweak.udpUpMbps != null || tweak.udpDownMbps != null) {
                 out.put(
                     "bandwidth",
                     JSONObject()
-                        .put("up", "$up mbps")
-                        .put("down", "$down mbps"),
+                        .put("up", "$finalUp mbps")
+                        .put("down", "$finalDown mbps"),
                 )
             }
             out.remove("up_mbps")
@@ -544,7 +571,7 @@ class UdpHysteriaEngine(
             if (explicitTweakSni.isNotBlank()) {
                 tlsObj.put("sni", explicitTweakSni)
             } else if (!tlsObj.has("sni") || tlsObj.optString("sni").isBlank()) {
-                val legacySni = out.optString("server_name").trim().ifBlank { rawHost }
+                val legacySni = out.optString("server_name").trim().ifBlank { parsedJsonHost }
                 if (legacySni.isNotBlank()) tlsObj.put("sni", legacySni)
             }
             if (!tlsObj.has("insecure")) {
@@ -560,9 +587,13 @@ class UdpHysteriaEngine(
 
             // Translate Hysteria v1 receive window / MTU flags -> `quic`
             val quicObj = out.optJSONObject("quic") ?: JSONObject()
-            val recvConn = out.optLong("recv_window_conn", 0L)
+            val tweakRecvConn = tweak.udpRecvWindowConn?.takeIf { it > 0L }
+            val recvConn = tweakRecvConn ?: out.optLong("recv_window_conn", 0L)
             val recvStream = out.optLong("recv_window", 0L)
-            if (recvConn > 0L && !quicObj.has("initConnReceiveWindow")) {
+            if (tweakRecvConn != null) {
+                quicObj.put("initConnReceiveWindow", tweakRecvConn)
+                quicObj.put("maxConnReceiveWindow", (tweakRecvConn * 2L).coerceAtLeast(tweakRecvConn))
+            } else if (recvConn > 0L && !quicObj.has("initConnReceiveWindow")) {
                 quicObj.put("initConnReceiveWindow", recvConn)
             }
             if (recvStream > 0L && !quicObj.has("initStreamReceiveWindow")) {

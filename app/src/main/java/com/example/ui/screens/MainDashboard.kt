@@ -165,8 +165,10 @@ fun AtNetVpnDashboard(
     val connectionNotice by viewModel.connectionNotice.collectAsStateWithLifecycle()
 
     var showServerSheet by remember { mutableStateOf(false) }
+    var serverSheetStartOnAdd by remember { mutableStateOf(false) }
     var serverSheetInitialFilter by remember { mutableStateOf<ProtocolType?>(null) }
     var showTweakSheet by remember { mutableStateOf(false) }
+    var tweakSheetStartOnCustom by remember { mutableStateOf(false) }
     var showCustomServerEditor by remember { mutableStateOf(false) }
     var customServerInitialProtocol by remember { mutableStateOf(ProtocolType.OPENVPN) }
     var showCustomTweakEditor by remember { mutableStateOf(false) }
@@ -339,8 +341,14 @@ fun AtNetVpnDashboard(
                         testTag = "drawer_add_own_server",
                         onClick = {
                             scope.launch { drawerState.close() }
-                            customServerInitialProtocol = uiState.compatibleProtocols.singleOrNull() ?: ProtocolType.OPENVPN
-                            showCustomServerEditor = true
+                            if (!uiState.isV2rayMode) {
+                                serverSheetInitialFilter = uiState.compatibleProtocols.singleOrNull()
+                                serverSheetStartOnAdd = true
+                                showServerSheet = true
+                            } else {
+                                customServerInitialProtocol = uiState.compatibleProtocols.singleOrNull() ?: ProtocolType.OPENVPN
+                                showCustomServerEditor = true
+                            }
                         },
                     )
                     AtNetDrawerRow(
@@ -349,7 +357,8 @@ fun AtNetVpnDashboard(
                         testTag = "drawer_add_own_tweaks",
                         onClick = {
                             scope.launch { drawerState.close() }
-                            showCustomTweakEditor = true
+                            tweakSheetStartOnCustom = true
+                            showTweakSheet = true
                         },
                     )
                     AtNetDrawerRow(
@@ -592,6 +601,7 @@ fun AtNetVpnDashboard(
                                 .clip(RoundedCornerShape(50))
                                 .clickable(enabled = !uiState.isV2rayMode) {
                                     serverSheetInitialFilter = telemetry.activeProtocol
+                                    serverSheetStartOnAdd = false
                                     showServerSheet = true
                                 }
                                 .testTag("protocol_badge_button"),
@@ -749,6 +759,7 @@ fun AtNetVpnDashboard(
                             },
                             onClick = {
                                 serverSheetInitialFilter = null
+                                serverSheetStartOnAdd = false
                                 showServerSheet = true
                             },
                         )
@@ -807,7 +818,10 @@ fun AtNetVpnDashboard(
                                 }
                             }
                         },
-                        onClick = { showTweakSheet = true },
+                        onClick = {
+                            tweakSheetStartOnCustom = false
+                            showTweakSheet = true
+                        },
                     )
 
                     Spacer(Modifier.height(10.dp))
@@ -887,11 +901,13 @@ fun AtNetVpnDashboard(
                                                 },
                                             )
                                         }
-                                        customServerInitialProtocol = requiredProto ?: ProtocolType.OPENVPN
-                                        showCustomServerEditor = true
+                                        serverSheetInitialFilter = requiredProto
+                                        serverSheetStartOnAdd = true
+                                        showServerSheet = true
                                     }
                                     uiState.isV2rayMode && uiState.selectedTweak == null -> {
-                                        showCustomTweakEditor = true
+                                        tweakSheetStartOnCustom = true
+                                        showTweakSheet = true
                                     }
                                     else -> {
                                         hideLogoOnConnect = true
@@ -951,18 +967,23 @@ fun AtNetVpnDashboard(
             isProbing = uiState.isProbingLatencies,
             initialProtocolFilter = serverSheetInitialFilter,
             allowedProtocols = uiState.compatibleProtocols,
+            initialStartOnAddTab = serverSheetStartOnAdd,
             onSelect = { srv ->
                 viewModel.selectServer(srv)
                 showServerSheet = false
+                serverSheetStartOnAdd = false
             },
+            onSaveServer = { srv ->
+                viewModel.saveCustomServer(srv)
+                serverSheetStartOnAdd = false
+            },
+            onPreviewXray = { uri -> viewModel.previewXrayJson(uri) },
             onDeleteCustom = { id -> viewModel.deleteCustomServer(id) },
             onProbeAll = { viewModel.probeAllServerLatencies() },
-            onOpenCustomEditor = {
+            onDismiss = {
                 showServerSheet = false
-                customServerInitialProtocol = uiState.compatibleProtocols.singleOrNull() ?: ProtocolType.OPENVPN
-                showCustomServerEditor = true
+                serverSheetStartOnAdd = false
             },
-            onDismiss = { showServerSheet = false },
         )
     }
 
@@ -971,16 +992,21 @@ fun AtNetVpnDashboard(
             tweaks = uiState.tweaks,
             selectedTweakId = uiState.preferences.selectedTweakId,
             activeProtocol = telemetry.activeProtocol,
+            initialStartOnCustomSetup = tweakSheetStartOnCustom,
             onSelect = { twk ->
                 viewModel.selectTweak(twk)
                 showTweakSheet = false
+                tweakSheetStartOnCustom = false
+            },
+            onSaveTweak = { twk ->
+                viewModel.saveCustomTweak(twk)
+                tweakSheetStartOnCustom = false
             },
             onDeleteCustom = { id -> viewModel.deleteCustomTweak(id) },
-            onOpenCustomTweak = {
+            onDismiss = {
                 showTweakSheet = false
-                showCustomTweakEditor = true
+                tweakSheetStartOnCustom = false
             },
-            onDismiss = { showTweakSheet = false },
         )
     }
 

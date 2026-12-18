@@ -216,6 +216,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveCustomServer(server: ServerProfile) {
         viewModelScope.launch {
+            val isUpdate = _uiState.value.servers.any { it.id == server.id }
             val list = repository.upsertServer(server.copy(isCustom = true))
             val currentTweak = _uiState.value.selectedTweak
             val isCompat = currentTweak == null || server.protocol in currentTweak.compatibleProtocols()
@@ -225,10 +226,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.value.preferences
             }
             repository.savePreferences(updatedPrefs)
+            val verb = if (isUpdate) "Updated" else "Saved"
             val msg = if (isCompat) {
-                "Saved '${server.name}'"
+                "$verb '${server.name}'"
             } else {
-                "Saved '${server.name}' (${server.protocol.badgeLabel})"
+                "$verb '${server.name}' (${server.protocol.badgeLabel})"
             }
             _uiState.update {
                 it.copy(
@@ -265,6 +267,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveCustomTweak(tweak: TweakProfile) {
         viewModelScope.launch {
+            val isUpdate = _uiState.value.tweaks.any { it.id == tweak.id }
             val list = repository.upsertTweak(tweak.copy(isCustom = true))
             val compat = tweak.compatibleProtocols()
             val pool = _uiState.value.servers.filter { it.isAutoSelect || it.protocol in compat }
@@ -275,11 +278,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 selectedServerId = nextSrv?.id.orEmpty(),
             )
             repository.savePreferences(prefs)
+            val verb = if (isUpdate) "Updated" else "Saved"
             _uiState.update {
                 it.copy(
                     tweaks = list,
                     preferences = prefs,
-                    bannerMessage = "Saved tweak '${tweak.name}'",
+                    bannerMessage = "$verb tweak '${tweak.name}'",
                 )
             }
             if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
