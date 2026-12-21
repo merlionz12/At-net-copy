@@ -11,6 +11,9 @@ import java.util.zip.ZipFile
 object NativeBinaryLocator {
 
     const val LIB_HEV_TUNNEL = "libhev-socks5-tunnel.so"
+    const val LIB_TUN2SOCKS = "libtun2socks.so"
+    const val LIB_PDNSD = "libpdnsd.so"
+    const val LIB_SYSTEM = "libsystem.so"
     const val LIB_DNSTT = "libdnstt.so"
     const val LIB_HYSTERIA = "libhysteria.so"
     const val LIB_OVPN_EXEC = "libovpnexec.so"
@@ -78,8 +81,36 @@ object NativeBinaryLocator {
             detail = xrayDetail,
         )
 
+        val tun2SocksInfo = validateElfBinary(
+            file = File(nativeDir, LIB_TUN2SOCKS),
+            requiresExecutable = true,
+            supportedAbis = supportedAbis,
+        )
+
+        val pdnsdInfo = validateElfBinary(
+            file = File(nativeDir, LIB_PDNSD),
+            requiresExecutable = true,
+            supportedAbis = supportedAbis,
+        )
+
+        val systemBridgeInfo = validateElfBinary(
+            file = File(nativeDir, LIB_SYSTEM),
+            requiresExecutable = false,
+            supportedAbis = supportedAbis,
+            extraCheck = {
+                if (net.typeblog.socks.System.isLoaded) {
+                    true to "JNI sendfd loaded"
+                } else {
+                    false to "JNI load error: ${net.typeblog.socks.System.loadError}"
+                }
+            },
+        )
+
         val validations = listOf(
             hevInfo,
+            tun2SocksInfo,
+            pdnsdInfo,
+            systemBridgeInfo,
             xrayInfo,
             hysteriaInfo,
             dnsttInfo,
@@ -89,6 +120,9 @@ object NativeBinaryLocator {
 
         return NativeCapabilities(
             hasHevSocks5Tunnel = hevInfo.isValid,
+            hasTun2Socks = tun2SocksInfo.isValid,
+            hasPdnsd = pdnsdInfo.isValid,
+            hasSystemBridge = systemBridgeInfo.isValid,
             hasXrayAar = xrayValid,
             hasOpenVpn = ovpnExecInfo.isValid && openvpnSharedInfo.isValid,
             hasDnstt = dnsttInfo.isValid,
@@ -411,6 +445,31 @@ object NativeBinaryLocator {
     fun resolveValidatedExecutable(context: Context, libraryFileName: String): BinaryValidationInfo {
         val file = File(context.applicationInfo.nativeLibraryDir, libraryFileName)
         return validateElfBinary(file = file, requiresExecutable = true)
+    }
+
+    fun findTun2SocksBinary(context: Context): File? {
+        val info = resolveValidatedExecutable(context, LIB_TUN2SOCKS)
+        return if (info.isValid) File(context.applicationInfo.nativeLibraryDir, LIB_TUN2SOCKS) else null
+    }
+
+    fun findPdnsdBinary(context: Context): File? {
+        val info = resolveValidatedExecutable(context, LIB_PDNSD)
+        return if (info.isValid) File(context.applicationInfo.nativeLibraryDir, LIB_PDNSD) else null
+    }
+
+    fun isSystemBridgeReady(context: Context): Boolean {
+        val info = validateElfBinary(
+            file = File(context.applicationInfo.nativeLibraryDir, LIB_SYSTEM),
+            requiresExecutable = false,
+            extraCheck = {
+                if (net.typeblog.socks.System.isLoaded) {
+                    true to "JNI loaded"
+                } else {
+                    false to "JNI load error: ${net.typeblog.socks.System.loadError}"
+                }
+            },
+        )
+        return info.isValid
     }
 
     fun findDnsttBinary(context: Context): File? {

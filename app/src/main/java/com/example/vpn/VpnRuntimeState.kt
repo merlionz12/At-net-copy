@@ -63,6 +63,9 @@ data class BinaryValidationInfo(
 
 data class NativeCapabilities(
     val hasHevSocks5Tunnel: Boolean = false,
+    val hasTun2Socks: Boolean = false,
+    val hasPdnsd: Boolean = false,
+    val hasSystemBridge: Boolean = false,
     val hasXrayAar: Boolean = false,
     val hasOpenVpn: Boolean = false,
     val hasDnstt: Boolean = false,

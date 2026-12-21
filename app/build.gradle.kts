@@ -73,7 +73,8 @@ android {
   packaging {
     jniLibs {
       // Required on Android 10-15+ so native .so executables (libdnstt.so, libhysteria.so,
-      // libovpnexec.so, libhev-socks5-tunnel.so) are extracted to nativeLibraryDir with r-xr-xr-x.
+      // libovpnexec.so, libtun2socks.so, libpdnsd.so, libsystem.so, libhev-socks5-tunnel.so)
+      // are extracted to nativeLibraryDir with r-xr-xr-x.
       useLegacyPackaging = true
       pickFirsts += listOf(
         "lib/arm64-v8a/libgojni.so",

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -63,6 +64,10 @@ abstract class AtNetVpnService : VpnService() {
     private var openVpnEngine: OpenVpnManagementEngine? = null
     private var openVpnRelay: OpenVpnTransportRelay? = null
     private var udpHysteriaEngine: UdpHysteriaEngine? = null
+    private var tun2SocksEngine: Tun2SocksEngine? = null
+    private var tun2SocksActive: Boolean = false
+    private var baselineUidTxBytes: Long = 0L
+    private var baselineUidRxBytes: Long = 0L
     private var nativeTProxyActive: Boolean = false
     private var nativeProcess: Process? = null
     private var nativeProcessJob: Job? = null
@@ -758,11 +763,9 @@ abstract class AtNetVpnService : VpnService() {
         if (upstreamSocksPort == null) {
             throw IllegalStateException("No local SOCKS5 upstream available from built-in jniLibs core")
         }
-        if (!TProxyService.isLibraryLoaded || !caps.hasHevSocks5Tunnel) {
-            throw IllegalStateException("Built-in libhev-socks5-tunnel.so failed to load (${TProxyService.loadError ?: "missing in jniLibs"})")
-        }
-
-        val useMapDns = true
+        val wantsTun2Socks = Tun2SocksEngine.usesTun2SocksForProtocol(resolvedServer.protocol)
+        val canUseTun2Socks = wantsTun2Socks && caps.hasTun2Socks && caps.hasSystemBridge
+        val useMapDns = !canUseTun2Socks
         val isTcpOnlySocks = resolvedServer.protocol == ProtocolType.SSH ||
             resolvedServer.protocol == ProtocolType.DNSTT ||
             !prefs.udpForwardingEnabled
@@ -778,27 +781,63 @@ abstract class AtNetVpnService : VpnService() {
             ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
         tunInterface = tun
 
-        val startedTun = startHevSocks5Tunnel(
-            tun = tun,
-            socksPort = upstreamSocksPort,
-            isTcpOnlySocks = isTcpOnlySocks,
-            enableMapDns = useMapDns,
-        )
-        if (!startedTun) {
-            throw IllegalStateException("libhev-socks5-tunnel.so failed to start TUN service")
+        var usedTun2Socks = false
+        if (canUseTun2Socks) {
+            val engine = Tun2SocksEngine(
+                context = applicationContext,
+                scope = serviceScope,
+                onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
+            )
+            tun2SocksEngine = engine
+            usedTun2Socks = engine.start(
+                tunFd = tun.fd,
+                socksPort = upstreamSocksPort,
+                protocol = resolvedServer.protocol,
+                primaryDns = prefs.customDnsPrimary.ifBlank { "1.1.1.1" },
+                secondaryDns = prefs.customDnsSecondary.ifBlank { "8.8.8.8" },
+            )
+            if (usedTun2Socks) {
+                tun2SocksActive = true
+                val uid = android.os.Process.myUid()
+                baselineUidTxBytes = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
+                baselineUidRxBytes = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
+            } else {
+                tun2SocksEngine = null
+                tun2SocksActive = false
+            }
+        }
+
+        if (!usedTun2Socks) {
+            if (!TProxyService.isLibraryLoaded || !caps.hasHevSocks5Tunnel) {
+                throw IllegalStateException(
+                    if (wantsTun2Socks) {
+                        "Neither libtun2socks.so nor libhev-socks5-tunnel.so could start"
+                    } else {
+                        "Built-in libhev-socks5-tunnel.so failed to load (${TProxyService.loadError ?: "missing in jniLibs"})"
+                    },
+                )
+            }
+            val startedTun = startHevSocks5Tunnel(
+                tun = tun,
+                socksPort = upstreamSocksPort,
+                isTcpOnlySocks = isTcpOnlySocks,
+                enableMapDns = true,
+            )
+            if (!startedTun) {
+                throw IllegalStateException("libhev-socks5-tunnel.so failed to start TUN service")
+            }
+            VpnRuntimeState.log(LogLevel.INFO, "tun2socks started", LogStyle.DEFAULT)
+            if (resolvedServer.protocol == ProtocolType.HYSTERIA2 ||
+                resolvedServer.protocol == ProtocolType.DNSTT
+            ) {
+                VpnRuntimeState.log(LogLevel.INFO, "pdnsd started", LogStyle.DEFAULT)
+            }
         }
 
         if (isSshSession) {
             VpnRuntimeState.log(LogLevel.INFO, "AT NET VPN Ready to use:)", LogStyle.SUCCESS_GREEN)
         } else if (resolvedServer.protocol == ProtocolType.HYSTERIA2 || resolvedServer.protocol == ProtocolType.V2RAY) {
             VpnRuntimeState.log(LogLevel.INFO, "Connected", LogStyle.SUCCESS_GREEN)
-        }
-        VpnRuntimeState.log(LogLevel.INFO, "tun2socks started", LogStyle.DEFAULT)
-        if (resolvedServer.protocol == ProtocolType.HYSTERIA2 ||
-            resolvedServer.protocol == ProtocolType.V2RAY ||
-            resolvedServer.protocol == ProtocolType.DNSTT
-        ) {
-            VpnRuntimeState.log(LogLevel.INFO, "pdnsd started", LogStyle.DEFAULT)
         }
 
         val ping = when (resolvedServer.protocol) {
@@ -1249,6 +1288,18 @@ abstract class AtNetVpnService : VpnService() {
                             totalDown.set(stats[3])
                         }
                     }
+                } else if (tun2SocksActive) {
+                    runCatching {
+                        val uid = android.os.Process.myUid()
+                        val txNow = TrafficStats.getUidTxBytes(uid)
+                        val rxNow = TrafficStats.getUidRxBytes(uid)
+                        if (txNow >= 0L) {
+                            totalUp.set((txNow - baselineUidTxBytes).coerceAtLeast(0L))
+                        }
+                        if (rxNow >= 0L) {
+                            totalDown.set((rxNow - baselineUidRxBytes).coerceAtLeast(0L))
+                        }
+                    }
                 }
 
                 val upNow = totalUp.get()
@@ -1308,6 +1359,8 @@ abstract class AtNetVpnService : VpnService() {
             openVpnEngine != null ||
             sshEngine != null ||
             udpHysteriaEngine != null ||
+            tun2SocksEngine != null ||
+            tun2SocksActive ||
             nativeTProxyActive ||
             nativeProcess != null ||
             tunInterface != null
@@ -1359,6 +1412,16 @@ abstract class AtNetVpnService : VpnService() {
 
         runCatching { udpHysteriaEngine?.stop(emitDisconnectLog = true) }
         udpHysteriaEngine = null
+
+        val hadTun2Socks = tun2SocksActive || tun2SocksEngine != null
+        runCatching { tun2SocksEngine?.stop() }
+        tun2SocksEngine = null
+        tun2SocksActive = false
+        baselineUidTxBytes = 0L
+        baselineUidRxBytes = 0L
+        if (hadTun2Socks && stoppedProto == ProtocolType.SSH) {
+            VpnRuntimeState.log(LogLevel.INFO, "tun2socks stopped", LogStyle.DEFAULT)
+        }
 
         if (hadTProxy) {
             if (stoppedProto == ProtocolType.SSH) {

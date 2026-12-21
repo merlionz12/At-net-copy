@@ -1823,4 +1823,76 @@ class ExampleUnitTest {
         ) { line -> afterInterrupt.add(line) }
         assertTrue(afterInterrupt.isEmpty())
     }
+
+    @Test
+    fun tun2SocksAndPdnsd_binariesValidAndWiredPerProtocol() {
+        val jniRoot = File("src/main/jniLibs").takeIf { it.exists() }
+            ?: File("app/src/main/jniLibs")
+        val allAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        val libs = listOf("libtun2socks.so", "libpdnsd.so", "libsystem.so")
+        for (abi in allAbis) {
+            for (lib in libs) {
+                val file = File(jniRoot, "$abi/$lib")
+                assertTrue("Missing $abi/$lib", file.exists())
+                val info = NativeBinaryLocator.validateElfBinary(
+                    file = file,
+                    requiresExecutable = false,
+                    supportedAbis = listOf(abi),
+                )
+                assertTrue("Invalid ELF $abi/$lib: ${info.detail}", info.isValid)
+                assertEquals(abi, info.detectedArch)
+                if (abi == "arm64-v8a" || abi == "x86_64") {
+                    assertEquals(
+                        "$abi/$lib must be 16KB page-size aligned",
+                        true,
+                        NativeBinaryLocator.isElf16KbAligned(file),
+                    )
+                }
+            }
+        }
+
+        // Routing matrix: SSH + DNSTT use tun2socks + pdnsd; V2Ray uses tun2socks only; Hysteria/OVPN unchanged
+        assertTrue(com.example.vpn.Tun2SocksEngine.usesTun2SocksForProtocol(ProtocolType.SSH))
+        assertTrue(com.example.vpn.Tun2SocksEngine.requiresPdnsdForProtocol(ProtocolType.SSH))
+        assertTrue(com.example.vpn.Tun2SocksEngine.usesTun2SocksForProtocol(ProtocolType.DNSTT))
+        assertTrue(com.example.vpn.Tun2SocksEngine.requiresPdnsdForProtocol(ProtocolType.DNSTT))
+        assertTrue(com.example.vpn.Tun2SocksEngine.usesTun2SocksForProtocol(ProtocolType.V2RAY))
+        assertFalse(com.example.vpn.Tun2SocksEngine.requiresPdnsdForProtocol(ProtocolType.V2RAY))
+        assertFalse(com.example.vpn.Tun2SocksEngine.usesTun2SocksForProtocol(ProtocolType.HYSTERIA2))
+        assertFalse(com.example.vpn.Tun2SocksEngine.usesTun2SocksForProtocol(ProtocolType.OPENVPN))
+
+        // SSH/DNSTT command includes --dnsgw pointing to pdnsd; V2Ray omits --dnsgw
+        val sshCmd = com.example.vpn.Tun2SocksEngine.buildTun2SocksCommand(
+            binaryPath = "/lib/libtun2socks.so",
+            tunFd = 42,
+            socksPort = 10808,
+            pidFilePath = "/files/tun2socks.pid",
+            enablePdnsdGateway = true,
+        )
+        assertTrue(sshCmd.contains("--dnsgw"))
+        assertTrue(sshCmd.contains("10.245.240.101:8091"))
+        assertTrue(sshCmd.contains("127.0.0.1:10808"))
+
+        val v2rayCmd = com.example.vpn.Tun2SocksEngine.buildTun2SocksCommand(
+            binaryPath = "/lib/libtun2socks.so",
+            tunFd = 42,
+            socksPort = 10808,
+            pidFilePath = "/files/tun2socks.pid",
+            enablePdnsdGateway = false,
+        )
+        assertFalse(v2rayCmd.contains("--dnsgw"))
+        assertTrue(v2rayCmd.contains("127.0.0.1:10808"))
+
+        val pdnsdConf = com.example.vpn.Tun2SocksEngine.buildPdnsdConfig(
+            cacheDir = "/data/user/0/app/files",
+            pidFilePath = "/data/user/0/app/files/pdnsd.pid",
+            primaryDns = "1.1.1.1",
+            secondaryDns = "8.8.8.8",
+        )
+        assertTrue(pdnsdConf.contains("query_method = tcp_only;"))
+        assertTrue(pdnsdConf.contains("server_port = 8091;"))
+        assertTrue(pdnsdConf.contains("ip = 1.1.1.1;"))
+        assertTrue(pdnsdConf.contains("ip = 8.8.8.8;"))
+        assertTrue(pdnsdConf.contains("pid_file = \"/data/user/0/app/files/pdnsd.pid\";"))
+    }
 }
