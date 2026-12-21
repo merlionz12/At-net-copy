@@ -134,7 +134,7 @@ class ExampleUnitTest {
 
             val jniRoot = File("src/main/jniLibs").takeIf { it.exists() }
                 ?: File("app/src/main/jniLibs")
-            val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            val abis = listOf("arm64-v8a", "x86_64")
             val libs = listOf(
                 "libhev-socks5-tunnel.so",
                 "libdnstt.so",
@@ -1113,12 +1113,32 @@ class ExampleUnitTest {
             com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.NetworkUnreachable,
             com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("connect: network is unreachable"),
         )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.Connected,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("SOCKS5 server up and running"),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.Connected,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("Client connected"),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.Reconnecting,
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("Connection to server lost, reconnecting..."),
+        )
+        assertTrue(
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("Out of retries, exiting...")
+                is com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.FatalError,
+        )
         assertTrue(
             com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("exiting")
                 is com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.FatalError,
         )
         assertTrue(
             com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("unknown command \"foo\"")
+                is com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.FatalError,
+        )
+        assertTrue(
+            com.example.vpn.UdpHysteriaEngine.classifyHysteriaLogLine("unknown flag: --bad")
                 is com.example.vpn.UdpHysteriaEngine.HysteriaLogEvent.FatalError,
         )
     }
@@ -1182,5 +1202,625 @@ class ExampleUnitTest {
         assertEquals(4, udpPreset.udpDownMbps)
         assertEquals(196608L, udpPreset.udpRecvWindowConn)
         assertEquals(setOf(ProtocolType.HYSTERIA2), udpPreset.compatibleProtocols())
+    }
+
+    @Test
+    fun configRepository_fieldMaps_roundTripAllServerPayloadAndPreferenceFields() {
+        val server = ServerProfile(
+            id = "srv_prefs_1",
+            name = "SG Multi",
+            countryCode = "SG",
+            isAutoSelect = false,
+            isCustom = true,
+            protocol = ProtocolType.HYSTERIA2,
+            serverType = "UDP TEST",
+            host = "fudp1.example.com:20000-50000~fudp2.example.com:20000-50000",
+            port = 20000,
+            tcpPort = 443,
+            udpPort = 20000,
+            sslPort = 8443,
+            username = "user1",
+            password = "pass1",
+            ovpnRawContent = "client\ndev tun",
+            dnsResolver = "1.1.1.1",
+            dohUrl = "https://dns.google/dns-query",
+            nameserverDomain = "ns.example.com",
+            publicKey = "abcdef123456",
+            portHoppingRange = "20000-50000",
+            hopIntervalSeconds = 45,
+            obfsPassword = "obfs!",
+            upMbps = 12,
+            downMbps = 34,
+            allowInsecure = false,
+            fastOpen = true,
+            disableMtuDiscovery = true,
+            udpConfigJson = "{\"up_mbps\":12}",
+            v2rayRawUri = "vless://uuid@host:443",
+            v2rayFullJson = "{\"outbounds\":[]}",
+        )
+        val serverMap = com.example.data.repository.ConfigRepository.serverFieldsToMap(server)
+        assertEquals(com.example.data.repository.ConfigRepository.SERVER_FIELD_KEYS.toSet(), serverMap.keys)
+        assertEquals(server, com.example.data.repository.ConfigRepository.serverFromFieldMap(serverMap))
+
+        val defaultServer = com.example.data.repository.ConfigRepository.serverFromFieldMap(emptyMap())
+        assertEquals(ProtocolType.HYSTERIA2, defaultServer.protocol)
+        assertEquals("UN", defaultServer.countryCode)
+        assertEquals("8.8.8.8", defaultServer.dnsResolver)
+        assertEquals(30, defaultServer.hopIntervalSeconds)
+        assertTrue(defaultServer.allowInsecure)
+
+        val tweak = TweakProfile(
+            id = "twk_prefs_1",
+            name = "UDP Fast 2/4",
+            networkTag = "Universal",
+            tweakInfo = "Low latency UDP",
+            tunnelType = "UDP Hysteria",
+            serverNeed = "Normal Server",
+            useDefaultProxy = true,
+            targetProtocol = ProtocolType.HYSTERIA2,
+            supportedProtocols = listOf(ProtocolType.HYSTERIA2, ProtocolType.SSH),
+            isCustom = true,
+            setupMode = SetupMode.HYSTERIA_OBFS,
+            autoReplaceHeader = false,
+            customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf][crlf]",
+            remoteProxyHost = "proxy.example.com",
+            remoteProxyPort = 8080,
+            sniHost = "cdn.example.com",
+            tlsVersion = "TLSv1.3",
+            wsPath = "/ws",
+            wsHost = "ws.example.com",
+            v2rayUseUri = true,
+            v2rayUri = "vless://id@edge:443",
+            v2rayProtocol = "trojan",
+            v2rayUuid = "11111111-2222-3333-4444-555555555555",
+            v2rayNetwork = "gRPC",
+            v2rayTlsEnabled = false,
+            v2rayAddress = "edge.example.com",
+            v2rayPort = 8443,
+            bugDns = "1.0.0.1",
+            udpUpMbps = 2,
+            udpDownMbps = 4,
+            udpRecvWindowConn = 196608L,
+        )
+        val tweakMap = com.example.data.repository.ConfigRepository.tweakFieldsToMap(tweak)
+        assertEquals(com.example.data.repository.ConfigRepository.TWEAK_FIELD_KEYS.toSet(), tweakMap.keys)
+        assertEquals(tweak, com.example.data.repository.ConfigRepository.tweakFromFieldMap(tweakMap))
+
+        val legacyNegativeUdp = com.example.data.repository.ConfigRepository.tweakFromFieldMap(
+            mapOf("udpUpMbps" to "-1", "udpDownMbps" to "-1", "udpRecvWindowConn" to "-1"),
+        )
+        assertNull(legacyNegativeUdp.udpUpMbps)
+        assertNull(legacyNegativeUdp.udpDownMbps)
+        assertNull(legacyNegativeUdp.udpRecvWindowConn)
+        assertEquals(ProtocolType.entries, legacyNegativeUdp.supportedProtocols)
+        assertEquals(SetupMode.DIRECT, legacyNegativeUdp.setupMode)
+
+        val prefs = com.example.data.repository.AppPreferences(
+            selectedServerId = "srv_prefs_1",
+            selectedTweakId = "twk_prefs_1",
+            configVersion = "6.21",
+            remainingMillis = 123_456L,
+            customDnsPrimary = "9.9.9.9",
+            customDnsSecondary = "1.0.0.1",
+            udpForwardingEnabled = false,
+            wakeLockEnabled = false,
+            splitTunnelDisallowedPackages = setOf("com.example.a", "com.example.b"),
+            v2rayMuxEnabled = true,
+            v2rayMuxConcurrency = 16,
+            v2raySniffingEnabled = false,
+            v2rayAllowInsecure = true,
+            v2rayLocalSocksPort = 10999,
+            v2rayRoutingMode = com.example.data.repository.V2rayRoutingMode.GLOBAL,
+            v2rayDomainStrategy = "AsIs",
+        )
+        val prefsMap = com.example.data.repository.ConfigRepository.preferencesFieldsToMap(prefs)
+        assertEquals(com.example.data.repository.ConfigRepository.PREF_FIELD_KEYS.toSet(), prefsMap.keys)
+        assertEquals(prefs, com.example.data.repository.ConfigRepository.preferencesFromFieldMap(prefsMap))
+    }
+
+    @Test
+    fun separatedVpnServices_and64BitElf16KbAlignment_matchSpec() {
+        assertEquals(
+            com.example.vpn.OpenVpnService::class.java,
+            com.example.vpn.AtNetVpnService.serviceClassFor(ProtocolType.OPENVPN),
+        )
+        assertEquals(
+            com.example.vpn.SshVpnService::class.java,
+            com.example.vpn.AtNetVpnService.serviceClassFor(ProtocolType.SSH),
+        )
+        assertEquals(
+            com.example.vpn.DnsttVpnService::class.java,
+            com.example.vpn.AtNetVpnService.serviceClassFor(ProtocolType.DNSTT),
+        )
+        assertEquals(
+            com.example.vpn.UdpHysteriaVpnService::class.java,
+            com.example.vpn.AtNetVpnService.serviceClassFor(ProtocolType.HYSTERIA2),
+        )
+        assertEquals(
+            com.example.vpn.V2rayVpnService::class.java,
+            com.example.vpn.AtNetVpnService.serviceClassFor(ProtocolType.V2RAY),
+        )
+
+        val jniRoot = File("src/main/jniLibs").takeIf { it.exists() }
+            ?: File("app/src/main/jniLibs")
+        val alignedLibs = listOf(
+            "arm64-v8a/libhev-socks5-tunnel.so",
+            "arm64-v8a/libhysteria.so",
+            "arm64-v8a/libopenvpn.so",
+            "arm64-v8a/libovpnexec.so",
+            "x86_64/libdnstt.so",
+            "x86_64/libhev-socks5-tunnel.so",
+            "x86_64/libopenvpn.so",
+            "x86_64/libovpnexec.so",
+        )
+        for (rel in alignedLibs) {
+            val f = File(jniRoot, rel)
+            assertTrue("Missing $rel", f.exists())
+            assertEquals("Expected 16KB ELF alignment for $rel", true, NativeBinaryLocator.isElf16KbAligned(f))
+        }
+        // arm64-v8a/libdnstt.so and replaced x86_64/libhysteria.so currently have overlapping 16KB pages
+        assertEquals(false, NativeBinaryLocator.isElf16KbAligned(File(jniRoot, "arm64-v8a/libdnstt.so")))
+        assertEquals(false, NativeBinaryLocator.isElf16KbAligned(File(jniRoot, "x86_64/libhysteria.so")))
+    }
+
+    @Test
+    fun udpConfigValidator_validatesUserHysteriaJsonSetupAndEdgeCases() {
+        val placeholderJson = """
+            {
+              "server": "serverip:port",
+              "obfs": "",
+              "auth_str": "username:password",
+              "up_mbps": 1,
+              "down_mbps": 2,
+              "retry": 3,
+              "retry_interval": 1,
+              "socks5": {
+                "listen": "127.0.0.1:1080"
+              },
+              "http": {
+                "listen": "127.0.0.1:8989"
+              },
+              "insecure": true,
+              "ca": "",
+              "recv_window_conn": 196608,
+              "recv_window": 491520
+            }
+        """.trimIndent()
+        val placeholderRes = com.example.vpn.UdpConfigValidator.validateJson(placeholderJson)
+        assertTrue(placeholderRes.isValid)
+        assertEquals(3, placeholderRes.warnings.size) // serverip, port, username:password
+        assertEquals(1, placeholderRes.upMbps)
+        assertEquals(2, placeholderRes.downMbps)
+        assertEquals(3, placeholderRes.retryPolicy.maxRetries)
+        assertEquals(1, placeholderRes.retryPolicy.retryIntervalSeconds)
+        assertEquals("127.0.0.1:1080", placeholderRes.socks5Listen)
+        assertEquals("127.0.0.1:8989", placeholderRes.httpListen)
+        assertEquals(true, placeholderRes.insecure)
+        assertEquals("", placeholderRes.ca)
+        assertEquals(196608L, placeholderRes.recvWindowConn)
+        assertEquals(491520L, placeholderRes.recvWindow)
+
+        val realJson = placeholderJson
+            .replace("serverip:port", "203.0.113.10:20000-50000")
+            .replace("username:password", "myuser:mypass")
+        val realRes = com.example.vpn.UdpConfigValidator.validateJson(realJson)
+        assertTrue(realRes.isValid)
+        assertTrue(realRes.warnings.isEmpty())
+        assertTrue(realRes.errors.isEmpty())
+        assertEquals("203.0.113.10", realRes.serverHost)
+        assertEquals("20000-50000", realRes.serverPortOrRange)
+        assertEquals("myuser:mypass", realRes.auth)
+        assertTrue(realRes.summary.contains("1/2 Mbps"))
+        assertTrue(realRes.summary.contains("retry 3x/1s"))
+        assertTrue(realRes.summary.contains("196608/491520"))
+        assertTrue(realRes.summary.contains("HTTP proxy ready"))
+
+        val badWindowAndPort = """
+            {
+              "server": "203.0.113.10:99999",
+              "auth_str": "u:p",
+              "up_mbps": 0,
+              "down_mbps": 2,
+              "socks5": { "listen": "127.0.0.1:1080" },
+              "http": { "listen": "127.0.0.1:1080" },
+              "recv_window_conn": 491520,
+              "recv_window": 196608
+            }
+        """.trimIndent()
+        val badRes = com.example.vpn.UdpConfigValidator.validateJson(badWindowAndPort)
+        assertFalse(badRes.isValid)
+        assertTrue(badRes.errors.any { it.contains("server port") })
+        assertTrue(badRes.errors.any { it.contains("up_mbps") })
+        assertTrue(badRes.errors.any { it.contains("http.listen") })
+        assertTrue(badRes.errors.any { it.contains("recv_window") })
+
+        assertEquals("******", com.example.vpn.UdpConfigPrefs.hide("secret"))
+        assertEquals("00:00:00", com.example.vpn.UdpHysteriaVpnService.getTime())
+    }
+
+    @Test
+    fun atNetVpnService_formatsNotificationLayoutAndBytes() {
+        assertEquals("0 B", com.example.vpn.AtNetVpnService.formatNotificationBytes(-5L))
+        assertEquals("512 B", com.example.vpn.AtNetVpnService.formatNotificationBytes(512L))
+        assertEquals("2.0 KB", com.example.vpn.AtNetVpnService.formatNotificationBytes(2048L))
+        assertEquals("1.50 MB", com.example.vpn.AtNetVpnService.formatNotificationBytes(1_572_864L))
+        assertEquals("2.00 GB", com.example.vpn.AtNetVpnService.formatNotificationBytes(2_147_483_648L))
+
+        val content = com.example.vpn.AtNetVpnService.buildNotificationContent(
+            serverName = "UDP TEST HYSTERIA",
+            bytesIn = 1_572_864L,
+            bytesOut = 2048L,
+            vpnStatus = "Connected",
+        )
+        assertEquals("UDP TEST HYSTERIA", content.title)
+        assertEquals("Bytes In: 1.50 MB  |  Bytes Out: 2.0 KB", content.summaryText)
+        assertEquals("VPN Status: Connected", content.subText)
+        assertEquals(
+            "Bytes In: 1.50 MB  |  Bytes Out: 2.0 KB\nVPN Status: Connected",
+            content.expandedText,
+        )
+
+        val fallback = com.example.vpn.AtNetVpnService.buildNotificationContent(
+            serverName = "   ",
+            bytesIn = 0L,
+            bytesOut = 0L,
+            vpnStatus = "",
+            fallbackTitle = "AT NET VPN • SSH",
+        )
+        assertEquals("AT NET VPN • SSH", fallback.title)
+        assertEquals("VPN Status: Disconnected", fallback.subText)
+    }
+
+    @Test
+    fun adsTimerAndLogsClipboard_formatAndAccumulateCorrectly() {
+        val expired = com.example.vpn.AdsTimerNotificationHelper.formatTimerContent(0L)
+        assertEquals("VPN Time Remaining", expired.title)
+        assertEquals("Time expired", expired.hoursLeftText)
+        assertEquals("00:00:00", expired.clockText)
+
+        val underHour = com.example.vpn.AdsTimerNotificationHelper.formatTimerContent(1_815_000L) // 30m 15s
+        assertEquals("Less than 1 hour left", underHour.hoursLeftText)
+        assertEquals("00:30:15", underHour.clockText)
+
+        val oneHour = com.example.vpn.AdsTimerNotificationHelper.formatTimerContent(3_600_000L)
+        assertEquals("1 hour left", oneHour.hoursLeftText)
+        assertEquals("1 hour left (01:00:00)", oneHour.summaryText)
+
+        val threeHours = com.example.vpn.AdsTimerNotificationHelper.formatTimerContent(10_805_000L) // 3h 0m 5s
+        assertEquals("3 hours left", threeHours.hoursLeftText)
+        assertEquals("Time Left: 03:00:05\n3 hours left", threeHours.expandedText)
+
+        com.example.vpn.VpnRuntimeState.consumePendingTimeMillis()
+        com.example.vpn.VpnRuntimeState.addPendingTimeMillis(7_200_000L)
+        com.example.vpn.VpnRuntimeState.addPendingTimeMillis(3_600_000L)
+        assertEquals(10_800_000L, com.example.vpn.VpnRuntimeState.consumePendingTimeMillis())
+        assertEquals(0L, com.example.vpn.VpnRuntimeState.consumePendingTimeMillis())
+
+        val sampleLogs = listOf(
+            com.example.vpn.VpnLogEntry(
+                id = 1L,
+                timestamp = "12:00:01 PM",
+                level = com.example.vpn.LogLevel.INFO,
+                message = "Starting UDP",
+            ),
+            com.example.vpn.VpnLogEntry(
+                id = 2L,
+                timestamp = "12:00:02 PM",
+                level = com.example.vpn.LogLevel.PROTOCOL,
+                message = "Connected",
+            ),
+        )
+        assertEquals(
+            "[12:00:01 PM] Starting UDP\n[12:00:02 PM] Connected",
+            com.example.ui.components.formatLogsForClipboard(sampleLogs),
+        )
+    }
+
+    @Test
+    fun rawServersJs_isEncryptedAndDecryptsWithAesHelperSpec() {
+        val rawFile = File("src/main/res/raw/servers.js").takeIf { it.exists() }
+            ?: File("app/src/main/res/raw/servers.js")
+        assertTrue("Missing app/src/main/res/raw/servers.js", rawFile.exists())
+        val cipherB64 = rawFile.readText(Charsets.UTF_8).trim()
+        assertTrue(cipherB64.isNotEmpty())
+        assertFalse("servers.js must be encrypted, not plaintext JSON", cipherB64.startsWith("{"))
+
+        // Mirror com.technore.tunnel.utils.AESHelper (SHA-256 key, 16-byte zero IV, AES/CBC/PKCS7Padding)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val keyBytes = digest.digest(
+            com.example.data.repository.EncryptedConfigLoader.DEFAULT_CONFIG_PASSWORD.toByteArray(Charsets.UTF_8),
+        )
+        val keySpec = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
+        val ivSpec = javax.crypto.spec.IvParameterSpec(ByteArray(16))
+        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec, ivSpec)
+        val plain = String(cipher.doFinal(java.util.Base64.getDecoder().decode(cipherB64)), Charsets.UTF_8)
+
+        assertTrue(plain.contains("\"configVersion\""))
+        assertTrue(plain.contains("\"servers\""))
+        assertTrue(plain.contains("\"tweaks\""))
+    }
+
+    @Test
+    fun addServerPills_andFormDraftMappers_coverAllScreenshotFields() {
+        val pills = com.example.ui.components.ADD_SERVER_PROTOCOL_PILLS
+        assertEquals(
+            listOf(
+                ProtocolType.SSH,
+                ProtocolType.DNSTT,
+                ProtocolType.HYSTERIA2,
+                ProtocolType.OPENVPN,
+            ),
+            pills.map { it.first },
+        )
+        assertFalse(pills.any { it.first == ProtocolType.V2RAY })
+
+        assertEquals(
+            ProtocolType.SSH,
+            com.example.ui.components.resolveAddServerInitialProtocol(
+                editingServer = null,
+                requestedProtocol = ProtocolType.V2RAY,
+                draftProtocolName = ProtocolType.V2RAY.name,
+                allowedProtocols = pills,
+            ),
+        )
+        assertEquals(
+            ProtocolType.DNSTT,
+            com.example.ui.components.resolveAddServerInitialProtocol(
+                editingServer = null,
+                requestedProtocol = ProtocolType.SSH,
+                draftProtocolName = ProtocolType.DNSTT.name,
+                allowedProtocols = pills,
+            ),
+        )
+
+        val serverDraft = mapOf(
+            com.example.data.repository.FormDraftPrefs.SRV_PROTOCOL to ProtocolType.DNSTT.name,
+            com.example.data.repository.FormDraftPrefs.SRV_NAME to "SG Node",
+            com.example.data.repository.FormDraftPrefs.SRV_SUBNAME to "WS Server",
+            com.example.data.repository.FormDraftPrefs.SRV_HOST to "sg.example.com",
+            com.example.data.repository.FormDraftPrefs.SRV_USERNAME to "alice",
+            com.example.data.repository.FormDraftPrefs.SRV_PASSWORD to "secret",
+            com.example.data.repository.FormDraftPrefs.SRV_SSH_PORT to "2222",
+            com.example.data.repository.FormDraftPrefs.SRV_SSL_PORT to "8443",
+            com.example.data.repository.FormDraftPrefs.SRV_TCP_PORT to "1194",
+            com.example.data.repository.FormDraftPrefs.SRV_UDP_PORT to "5353",
+            com.example.data.repository.FormDraftPrefs.SRV_OVPN_RAW to "client\ndev tun",
+            com.example.data.repository.FormDraftPrefs.SRV_DNSTT_NS_HOST to "ns.example.com",
+            com.example.data.repository.FormDraftPrefs.SRV_DNSTT_KEY to "abcd1234",
+            com.example.data.repository.FormDraftPrefs.SRV_UDP_DNS to "1.1.1.1",
+            com.example.data.repository.FormDraftPrefs.SRV_DOH_URL to "https://dns.quad9.net/dns-query",
+            com.example.data.repository.FormDraftPrefs.SRV_OBFS to "myobfs",
+            com.example.data.repository.FormDraftPrefs.SRV_UDP_CONFIG_JSON to "{\"up_mbps\":1}",
+        )
+        assertEquals(com.example.data.repository.FormDraftPrefs.SERVER_DRAFT_KEYS.toSet(), serverDraft.keys)
+
+        val baseServer = com.example.ui.components.InitialServerFields(
+            serverName = "",
+            subname = "WS Server",
+            host = "",
+            countryCode = "UN",
+            tcpPortText = "110",
+            udpPortText = "53",
+            sslPortText = "443",
+            sshPortText = "22",
+            username = "",
+            password = "",
+            ovpnRaw = "",
+            nameserverDomain = "",
+            dnsttPubKey = "",
+            dnsResolver = "8.8.8.8",
+            dohUrl = "https://dns.google/dns-query",
+            obfsPass = "",
+            hysteriaPortText = "443",
+            portHopping = "20000-50000",
+            hopIntervalText = "30",
+            upMbps = "50",
+            downMbps = "100",
+            allowInsecure = true,
+            fastOpen = false,
+            udpConfigJson = "",
+            v2rayUri = "",
+            v2rayJsonPreview = "",
+        )
+        val mergedServer = com.example.ui.components.applyServerDraftToInitialFields(baseServer, serverDraft)
+        assertEquals("SG Node", mergedServer.serverName)
+        assertEquals("sg.example.com", mergedServer.host)
+        assertEquals("alice", mergedServer.username)
+        assertEquals("secret", mergedServer.password)
+        assertEquals("2222", mergedServer.sshPortText)
+        assertEquals("8443", mergedServer.sslPortText)
+        assertEquals("1194", mergedServer.tcpPortText)
+        assertEquals("5353", mergedServer.udpPortText)
+        assertEquals("client\ndev tun", mergedServer.ovpnRaw)
+        assertEquals("ns.example.com", mergedServer.nameserverDomain)
+        assertEquals("abcd1234", mergedServer.dnsttPubKey)
+        assertEquals("1.1.1.1", mergedServer.dnsResolver)
+        assertEquals("https://dns.quad9.net/dns-query", mergedServer.dohUrl)
+        assertEquals("myobfs", mergedServer.obfsPass)
+        assertEquals("{\"up_mbps\":1}", mergedServer.udpConfigJson)
+
+        val tweakDraft = mapOf(
+            com.example.data.repository.FormDraftPrefs.TWK_PROTOCOL to "V2RAY",
+            com.example.data.repository.FormDraftPrefs.TWK_NAME to "My Payload",
+            com.example.data.repository.FormDraftPrefs.TWK_INFO to "Fast CDN",
+            com.example.data.repository.FormDraftPrefs.TWK_TUNNEL_MODE to "SSL_PAYLOAD_WS",
+            com.example.data.repository.FormDraftPrefs.TWK_SERVER_NEED to "CLOUDFRONT",
+            com.example.data.repository.FormDraftPrefs.TWK_PROXY_PORT to "8080",
+            com.example.data.repository.FormDraftPrefs.TWK_USE_DEFAULT_PROXY to "true",
+            com.example.data.repository.FormDraftPrefs.TWK_CUSTOM_PROXY to "1.2.3.4",
+            com.example.data.repository.FormDraftPrefs.TWK_PAYLOAD to "GET / HTTP/1.1[crlf][crlf]",
+            com.example.data.repository.FormDraftPrefs.TWK_AUTO_REPLACE_HEADER to "false",
+            com.example.data.repository.FormDraftPrefs.TWK_SNI_HOST to "sni.example.com",
+            com.example.data.repository.FormDraftPrefs.TWK_TLS_VERSION to "TLSv1.3",
+            com.example.data.repository.FormDraftPrefs.TWK_UDP_UP_MBPS to "3",
+            com.example.data.repository.FormDraftPrefs.TWK_UDP_DOWN_MBPS to "6",
+            com.example.data.repository.FormDraftPrefs.TWK_UDP_RECV_WINDOW to "491520",
+            com.example.data.repository.FormDraftPrefs.TWK_BUG_DNS to "9.9.9.9",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_USE_URI to "true",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_URI to "vless://uuid@edge:443",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_PROTOCOL to "trojan",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_NETWORK to "gRPC",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_UUID to "uuid-123",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_ADDRESS to "edge.example.com",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_PORT to "8443",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_HOST to "ws.example.com",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_PATH to "/grpc",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_TLS_ENABLED to "false",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_SNI to "v2sni.example.com",
+        )
+        assertEquals(com.example.data.repository.FormDraftPrefs.TWEAK_DRAFT_KEYS.toSet(), tweakDraft.keys)
+
+        val baseTweak = com.example.ui.components.InitialTweakFields(
+            tweakName = "",
+            tweakInfo = "",
+            tunnelType = com.example.data.model.TunnelType.HTTP_WS_PROXY,
+            serverNeed = com.example.data.model.ServerNeedType.NORMAL,
+            proxyPort = "80",
+            useDefaultProxy = false,
+            customProxy = "",
+            payload = "",
+            autoReplaceHeader = true,
+            sniHost = "",
+            tlsVersion = com.example.data.model.TlsVersionOption.TLS_V1_2,
+            udpUpMbpsText = "2",
+            udpDownMbpsText = "4",
+            udpRecvWindowText = "196608",
+            v2rayUseUri = false,
+            v2rayUri = "",
+            v2rayProtocol = com.example.data.model.V2rayProtocolOption.VLESS,
+            v2rayUuid = "",
+            v2rayNetwork = com.example.data.model.V2rayNetworkType.WEBSOCKET,
+            v2rayTlsEnabled = true,
+            v2rayAddress = "",
+            v2rayPort = "443",
+            v2rayHost = "",
+            v2rayPath = "/",
+            v2raySni = "",
+            bugDns = "",
+        )
+        val mergedTweak = com.example.ui.components.applyTweakDraftToInitialFields(baseTweak, tweakDraft)
+        assertEquals("V2RAY", com.example.ui.components.resolveTweakDraftProtocolName(tweakDraft))
+        assertEquals("My Payload", mergedTweak.tweakName)
+        assertEquals("Fast CDN", mergedTweak.tweakInfo)
+        assertEquals(com.example.data.model.TunnelType.SSL_PAYLOAD_WS, mergedTweak.tunnelType)
+        assertEquals(com.example.data.model.ServerNeedType.CLOUDFRONT, mergedTweak.serverNeed)
+        assertEquals("8080", mergedTweak.proxyPort)
+        assertTrue(mergedTweak.useDefaultProxy)
+        assertEquals("1.2.3.4", mergedTweak.customProxy)
+        assertFalse(mergedTweak.autoReplaceHeader)
+        assertEquals("3", mergedTweak.udpUpMbpsText)
+        assertEquals("6", mergedTweak.udpDownMbpsText)
+        assertEquals("491520", mergedTweak.udpRecvWindowText)
+        assertEquals("9.9.9.9", mergedTweak.bugDns)
+        assertTrue(mergedTweak.v2rayUseUri)
+        assertEquals("vless://uuid@edge:443", mergedTweak.v2rayUri)
+        assertEquals(com.example.data.model.V2rayProtocolOption.TROJAN, mergedTweak.v2rayProtocol)
+        assertEquals(com.example.data.model.V2rayNetworkType.GRPC, mergedTweak.v2rayNetwork)
+        assertEquals("uuid-123", mergedTweak.v2rayUuid)
+        assertEquals("edge.example.com", mergedTweak.v2rayAddress)
+        assertEquals("8443", mergedTweak.v2rayPort)
+        assertEquals("ws.example.com", mergedTweak.v2rayHost)
+        assertEquals("/grpc", mergedTweak.v2rayPath)
+        assertFalse(mergedTweak.v2rayTlsEnabled)
+        assertEquals("v2sni.example.com", mergedTweak.v2raySni)
+    }
+
+    @Test
+    fun connectedTimerAndNotificationVisibility_behaveAsExpected() {
+        // Countdown only decrements when CONNECTED
+        assertEquals(
+            10_000L,
+            com.example.vpn.VpnRuntimeState.computeNextRemainingMillis(
+                currentRemainingMillis = 10_000L,
+                pendingAddedMillis = 0L,
+                status = com.example.vpn.ConnectionStatus.DISCONNECTED,
+                tickMillis = 1000L,
+            ),
+        )
+        assertEquals(
+            10_000L,
+            com.example.vpn.VpnRuntimeState.computeNextRemainingMillis(
+                currentRemainingMillis = 10_000L,
+                pendingAddedMillis = 0L,
+                status = com.example.vpn.ConnectionStatus.CONNECTING,
+                tickMillis = 1000L,
+            ),
+        )
+        assertEquals(
+            9_000L,
+            com.example.vpn.VpnRuntimeState.computeNextRemainingMillis(
+                currentRemainingMillis = 10_000L,
+                pendingAddedMillis = 0L,
+                status = com.example.vpn.ConnectionStatus.CONNECTED,
+                tickMillis = 1000L,
+            ),
+        )
+        assertEquals(
+            7_209_000L,
+            com.example.vpn.VpnRuntimeState.computeNextRemainingMillis(
+                currentRemainingMillis = 10_000L,
+                pendingAddedMillis = 7_200_000L,
+                status = com.example.vpn.ConnectionStatus.CONNECTED,
+                tickMillis = 1000L,
+            ),
+        )
+        assertEquals(
+            0L,
+            com.example.vpn.VpnRuntimeState.computeNextRemainingMillis(
+                currentRemainingMillis = 500L,
+                pendingAddedMillis = 0L,
+                status = com.example.vpn.ConnectionStatus.CONNECTED,
+                tickMillis = 1000L,
+            ),
+        )
+
+        // Timer notification disappears on connect, while active, and when Disconnected
+        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.DISCONNECTED))
+        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.ERROR))
+        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.CONNECTING))
+        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.RECONNECTING))
+        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.CONNECTED))
+        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.DISCONNECTING))
+
+        // Reconnecting countdown stays paused and status text renders properly
+        assertEquals(
+            10_000L,
+            com.example.vpn.VpnRuntimeState.computeNextRemainingMillis(
+                currentRemainingMillis = 10_000L,
+                pendingAddedMillis = 0L,
+                status = com.example.vpn.ConnectionStatus.RECONNECTING,
+                tickMillis = 1000L,
+            ),
+        )
+        assertEquals("Reconnecting...", com.example.vpn.ConnectionStatus.RECONNECTING.displayLabel)
+        assertEquals("Connecting...", com.example.vpn.ConnectionStatus.CONNECTING.displayLabel)
+        assertEquals("Connected", com.example.vpn.ConnectionStatus.CONNECTED.displayLabel)
+        assertEquals("Disconnecting...", com.example.vpn.ConnectionStatus.DISCONNECTING.displayLabel)
+        assertEquals("Disconnected", com.example.vpn.ConnectionStatus.DISCONNECTED.displayLabel)
+        assertEquals("Error", com.example.vpn.ConnectionStatus.ERROR.displayLabel)
+    }
+
+    @Test
+    fun slowDnsStreamReader_swallowsInterruptedIoAndReadsLinesSafely() {
+        val collected = mutableListOf<String>()
+        val sample = "starting dnstt\npubkey ok\n".byteInputStream()
+        com.example.vpn.AtNetVpnService.readProcessLinesSafely(
+            input = sample,
+            isStopping = { false },
+        ) { line -> collected.add(line) }
+        assertEquals(listOf("starting dnstt", "pubkey ok"), collected)
+
+        val interruptedStream = object : java.io.InputStream() {
+            override fun read(): Int {
+                throw java.io.InterruptedIOException("read interrupted by close() on another thread")
+            }
+        }
+        val afterInterrupt = mutableListOf<String>()
+        com.example.vpn.AtNetVpnService.readProcessLinesSafely(
+            input = interruptedStream,
+            isStopping = { false },
+        ) { line -> afterInterrupt.add(line) }
+        assertTrue(afterInterrupt.isEmpty())
     }
 }

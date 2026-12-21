@@ -214,14 +214,95 @@ object NativeBinaryLocator {
         }
 
         val kb = size / 1024L
+        val typeNote = if (eType == 2) " • non-PIE" else ""
+        val pageAlignNote = when (isElf16KbAligned(file)) {
+            true -> " • 16KB OK"
+            false -> " • 4KB (needs 16KB rebuild)"
+            null -> ""
+        }
         val suffix = extra?.second?.let { " • $it" }.orEmpty()
         return BinaryValidationInfo(
             name = file.name,
             isValid = true,
             sizeBytes = size,
             detectedArch = archName,
-            detail = "ELF OK ($archName, ${kb} KB)$suffix",
+            detail = "ELF OK ($archName, ${kb} KB)$typeNote$pageAlignNote$suffix",
         )
+    }
+
+    /**
+     * Checks whether a 64-bit ELF binary satisfies Android 15+/Google Play 16KB page-size rules:
+     * every PT_LOAD segment has p_align >= 16384, (p_offset % 16384) == (p_vaddr % 16384),
+     * and adjacent segments with different permissions do not share a 16KB virtual page.
+     * Returns null for 32-bit or unreadable ELFs.
+     */
+    fun isElf16KbAligned(file: File): Boolean? {
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val ehdr = ByteArray(64)
+                raf.readFully(ehdr)
+                if (ehdr[0] != 0x7F.toByte() ||
+                    ehdr[1] != 'E'.code.toByte() ||
+                    ehdr[2] != 'L'.code.toByte() ||
+                    ehdr[3] != 'F'.code.toByte() ||
+                    ehdr[4].toInt() != 2 || // ELFCLASS64
+                    ehdr[5].toInt() != 1 // ELFDATA2LSB
+                ) {
+                    return null
+                }
+                fun readU16(buf: ByteArray, off: Int): Int =
+                    (buf[off].toInt() and 0xFF) or ((buf[off + 1].toInt() and 0xFF) shl 8)
+                fun readU32(buf: ByteArray, off: Int): Long =
+                    (buf[off].toLong() and 0xFFL) or
+                        ((buf[off + 1].toLong() and 0xFFL) shl 8) or
+                        ((buf[off + 2].toLong() and 0xFFL) shl 16) or
+                        ((buf[off + 3].toLong() and 0xFFL) shl 24)
+                fun readU64(buf: ByteArray, off: Int): Long =
+                    readU32(buf, off) or (readU32(buf, off + 4) shl 32)
+
+                val ePhOff = readU64(ehdr, 32)
+                val ePhEntSize = readU16(ehdr, 54)
+                val ePhNum = readU16(ehdr, 56)
+                if (ePhEntSize < 56 || ePhNum <= 0) return null
+
+                val pageSize = 16384L
+                val pageMask = (pageSize - 1L).inv()
+                data class LoadSeg(val flags: Long, val offset: Long, val vaddr: Long, val memsz: Long, val align: Long)
+                val loads = mutableListOf<LoadSeg>()
+                val phBuf = ByteArray(ePhEntSize)
+                for (i in 0 until ePhNum) {
+                    raf.seek(ePhOff + i.toLong() * ePhEntSize.toLong())
+                    raf.readFully(phBuf)
+                    val pType = readU32(phBuf, 0)
+                    if (pType == 1L) { // PT_LOAD
+                        loads += LoadSeg(
+                            flags = readU32(phBuf, 4),
+                            offset = readU64(phBuf, 8),
+                            vaddr = readU64(phBuf, 16),
+                            memsz = readU64(phBuf, 40),
+                            align = readU64(phBuf, 48),
+                        )
+                    }
+                }
+                if (loads.isEmpty()) return null
+                for (seg in loads) {
+                    if (seg.align < pageSize) return false
+                    if ((seg.offset % pageSize) != (seg.vaddr % pageSize)) return false
+                }
+                val sorted = loads.sortedBy { it.vaddr }
+                for (i in 0 until sorted.size - 1) {
+                    val cur = sorted[i]
+                    val next = sorted[i + 1]
+                    if (cur.memsz <= 0L) continue
+                    val curEndPage = (cur.vaddr + cur.memsz - 1L) and pageMask
+                    val nextStartPage = next.vaddr and pageMask
+                    if (curEndPage == nextStartPage && cur.flags != next.flags) {
+                        return false
+                    }
+                }
+                true
+            }
+        }.getOrNull()
     }
 
     private data class XrayValidationResult(

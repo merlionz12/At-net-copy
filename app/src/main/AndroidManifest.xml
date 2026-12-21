@@ -17,9 +17,8 @@
     </queries>
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:extractNativeLibs="true"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -41,16 +40,73 @@
         </activity>
 
         <service
-            android:name=".vpn.AtNetVpnService"
+            android:name=".vpn.OpenVpnService"
             android:exported="false"
             android:foregroundServiceType="specialUse"
+            android:label="@string/vpn_service_openvpn_label"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="@string/fgs_special_use_desc" />
+                android:value="@string/fgs_special_use_openvpn_desc" />
+        </service>
+
+        <service
+            android:name=".vpn.SshVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:label="@string/vpn_service_ssh_label"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="@string/fgs_special_use_ssh_desc" />
+        </service>
+
+        <service
+            android:name=".vpn.DnsttVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:label="@string/vpn_service_dnstt_label"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="@string/fgs_special_use_dnstt_desc" />
+        </service>
+
+        <service
+            android:name=".vpn.UdpHysteriaVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:label="@string/vpn_service_hysteria_label"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="@string/fgs_special_use_hysteria_desc" />
+        </service>
+
+        <service
+            android:name=".vpn.V2rayVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:label="@string/vpn_service_v2ray_label"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="@string/fgs_special_use_v2ray_desc" />
         </service>
     </application>
 

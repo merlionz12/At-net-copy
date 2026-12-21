@@ -1,7 +1,19 @@
 <resources>
     <string name="app_name">AT NET VPN</string>
     <string name="vpn_service_label">AT NET VPN Tunnel</string>
+    <string name="vpn_service_openvpn_label">AT NET VPN • OpenVPN</string>
+    <string name="vpn_service_ssh_label">AT NET VPN • SSH</string>
+    <string name="vpn_service_dnstt_label">AT NET VPN • DNSTT</string>
+    <string name="vpn_service_hysteria_label">AT NET VPN • UDP Hysteria</string>
+    <string name="vpn_service_v2ray_label">AT NET VPN • V2Ray</string>
     <string name="vpn_notification_channel_name">VPN Connection Status</string>
     <string name="vpn_notification_channel_desc">Shows active VPN tunnel status and live traffic statistics.</string>
+    <string name="ads_timer_notification_channel_name">VPN Timer &amp; Ad Rewards</string>
+    <string name="ads_timer_notification_channel_desc">Displays remaining VPN hours and countdown timer after watching ads.</string>
     <string name="fgs_special_use_desc">Maintains persistent encrypted VPN tunnel routing using Android VpnService.</string>
+    <string name="fgs_special_use_openvpn_desc">Maintains persistent encrypted OpenVPN tunnel routing using Android VpnService.</string>
+    <string name="fgs_special_use_ssh_desc">Maintains persistent encrypted SSH tunnel routing using Android VpnService.</string>
+    <string name="fgs_special_use_dnstt_desc">Maintains persistent encrypted DNSTT SlowDNS tunnel routing using Android VpnService.</string>
+    <string name="fgs_special_use_hysteria_desc">Maintains persistent encrypted UDP Hysteria 2 tunnel routing using Android VpnService.</string>
+    <string name="fgs_special_use_v2ray_desc">Maintains persistent encrypted V2Ray/Xray tunnel routing using Android VpnService.</string>
 </resources>

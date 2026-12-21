@@ -39,12 +39,21 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-class AtNetVpnService : VpnService() {
+abstract class AtNetVpnService : VpnService() {
+
+    protected abstract val enforcedProtocol: ProtocolType
+    protected abstract val notificationTitleResId: Int
+    protected abstract val notificationChannelId: String
+    protected abstract val notificationId: Int
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var repository: ConfigRepository
@@ -56,6 +65,9 @@ class AtNetVpnService : VpnService() {
     private var udpHysteriaEngine: UdpHysteriaEngine? = null
     private var nativeTProxyActive: Boolean = false
     private var nativeProcess: Process? = null
+    private var nativeProcessJob: Job? = null
+    @Volatile
+    private var nativeProcessStopping = AtomicBoolean(false)
     private var wakeLock: PowerManager.WakeLock? = null
     private var activeSessionProtocol: ProtocolType? = null
     private var telemetryJob: Job? = null
@@ -66,20 +78,33 @@ class AtNetVpnService : VpnService() {
     private val networkCallbackRegistered = AtomicBoolean(false)
     @Volatile
     private var activeCandidateCursor = 0
+    @Volatile
+    private var activeSessionServerName: String = ""
+    @Volatile
+    private var activeNotificationStatus: String = "Connecting..."
+    @Volatile
+    private var connectedSinceMs: Long = 0L
+    @Volatile
+    private var lastKnownRemainingMillis: Long = 0L
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             VpnRuntimeState.log(LogLevel.INFO, "Available network", LogStyle.DEFAULT)
+            logNetworkStateChange(showIfUnchanged = false)
         }
 
         override fun onLost(network: Network) {
             VpnRuntimeState.log(LogLevel.WARN, "Network lost", LogStyle.WARNING)
+            logNetworkStateChange(showIfUnchanged = false)
         }
 
         override fun onUnavailable() {
             VpnRuntimeState.log(LogLevel.WARN, "Network unavailable", LogStyle.WARNING)
         }
     }
+
+    @Volatile
+    private var lastNetworkStateLog: String = ""
 
     private val totalUp = AtomicLong(0L)
     private val totalDown = AtomicLong(0L)
@@ -103,11 +128,43 @@ class AtNetVpnService : VpnService() {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
                 userRequestedStop.set(true)
+                AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
                 disconnectVpn("Disconnected")
+            }
+            ACTION_RECONNECT -> {
+                userRequestedStop.set(false)
+                liveReconnectCount.set(0L)
+                connectedSinceMs = 0L
+                activeSessionServerName = resolveSelectedServerDisplayName()
+                AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(
+                        status = ConnectionStatus.RECONNECTING,
+                        upSpeedBps = 0L,
+                        downSpeedBps = 0L,
+                        statusDetail = "Reconnecting...",
+                    )
+                }
+                VpnRuntimeState.log(LogLevel.INFO, "Reconnecting tunnel...", LogStyle.READY_ORANGE)
+                promoteToForeground("Reconnecting...")
+                val previousJob = connectJob
+                val nextStart = if (activeSessionProtocol != null) activeCandidateCursor else 0
+                val attemptId = connectAttemptCounter.incrementAndGet()
+                connectJob = serviceScope.launch {
+                    telemetryJob?.cancel()
+                    cleanupActiveTunnel(clearSensitive = false)
+                    runCatching { previousJob?.cancelAndJoin() }
+                    if (attemptId == connectAttemptCounter.get() && !userRequestedStop.get()) {
+                        connectPipeline(attemptId, startIndex = nextStart, isReconnect = true)
+                    }
+                }
             }
             ACTION_CONNECT, null -> {
                 userRequestedStop.set(false)
                 liveReconnectCount.set(0L)
+                connectedSinceMs = 0L
+                activeSessionServerName = resolveSelectedServerDisplayName()
+                AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
                 promoteToForeground("Connecting...")
                 val previousJob = connectJob
                 val attemptId = connectAttemptCounter.incrementAndGet()
@@ -134,6 +191,7 @@ class AtNetVpnService : VpnService() {
         val stillRunning = activeSessionProtocol != null ||
             connectJob?.isActive == true ||
             telemetry.status == ConnectionStatus.CONNECTING ||
+            telemetry.status == ConnectionStatus.RECONNECTING ||
             telemetry.status == ConnectionStatus.CONNECTED
         if (stillRunning) {
             disconnectVpn("Disconnected")
@@ -154,7 +212,11 @@ class AtNetVpnService : VpnService() {
         return caps
     }
 
-    private suspend fun connectPipeline(attemptId: Long, startIndex: Int = 0) {
+    private suspend fun connectPipeline(
+        attemptId: Long,
+        startIndex: Int = 0,
+        isReconnect: Boolean = false,
+    ) {
         cleanupActiveTunnel(clearSensitive = false)
         totalUp.set(0L)
         totalDown.set(0L)
@@ -192,6 +254,16 @@ class AtNetVpnService : VpnService() {
         var rawSelectedServer: ServerProfile? = null
 
         if (isV2rayTweak) {
+            if (enforcedProtocol != ProtocolType.V2RAY) {
+                val msg = "Active payload requires V2Ray service (${enforcedProtocol.badgeLabel} service started)."
+                VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
+                AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(status = ConnectionStatus.ERROR, statusDetail = msg)
+                }
+                stopSelfSafely()
+                return
+            }
             val uriHost = if (selectedTweak.v2rayUseUri && selectedTweak.v2rayUri.isNotBlank()) {
                 runCatching { android.net.Uri.parse(selectedTweak.v2rayUri.trim()).host.orEmpty() }
                     .getOrDefault("")
@@ -256,6 +328,9 @@ class AtNetVpnService : VpnService() {
             displayServerName = selectedTweak.name
         } else {
             val compatibleProtocols = selectedTweak.compatibleProtocols()
+                .filter { it == enforcedProtocol }
+                .toSet()
+                .ifEmpty { setOf(enforcedProtocol) }
             val compatibleServers = servers.filter { it.isAutoSelect || it.protocol in compatibleProtocols }
             val concreteCompatible = compatibleServers.filter { !it.isAutoSelect }
             val rawServer = compatibleServers.firstOrNull { it.id == prefs.selectedServerId }
@@ -263,9 +338,10 @@ class AtNetVpnService : VpnService() {
                 ?: compatibleServers.firstOrNull()
             rawSelectedServer = rawServer
             if (rawServer == null || concreteCompatible.isEmpty()) {
-                val requiredLabel = compatibleProtocols.joinToString(" / ") { it.badgeLabel }
+                val requiredLabel = enforcedProtocol.badgeLabel
                 val msg = "No $requiredLabel Server configured for '${selectedTweak.name}'. Add a matching server via Custom Setup."
                 VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
+                AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
                 VpnRuntimeState.updateTelemetry {
                     it.copy(status = ConnectionStatus.ERROR, statusDetail = msg)
                 }
@@ -306,6 +382,13 @@ class AtNetVpnService : VpnService() {
             }
 
             activeSessionProtocol = resolvedServer.protocol
+            activeSessionServerName = candidateDisplayName
+            updateActiveNotification(
+                statusText = activeNotificationStatus,
+                bytesIn = 0L,
+                bytesOut = 0L,
+                showChronometer = false,
+            )
             if (candidates.size > 1 && (step > 0 || startIndex > 0)) {
                 VpnRuntimeState.log(
                     LogLevel.INFO,
@@ -314,9 +397,15 @@ class AtNetVpnService : VpnService() {
                 )
             }
 
+            val stepStatus = if (isReconnect || step > 0) {
+                ConnectionStatus.RECONNECTING
+            } else {
+                ConnectionStatus.CONNECTING
+            }
+            val verb = if (stepStatus == ConnectionStatus.RECONNECTING) "Reconnecting" else "Connecting"
             VpnRuntimeState.updateTelemetry {
                 it.copy(
-                    status = ConnectionStatus.CONNECTING,
+                    status = stepStatus,
                     activeProtocol = resolvedServer.protocol,
                     activeServerName = candidateDisplayName,
                     activeTweakName = effectiveTweak.name,
@@ -326,7 +415,9 @@ class AtNetVpnService : VpnService() {
                     downSpeedBps = 0L,
                     durationSeconds = 0L,
                     statusDetail = if (candidates.size > 1) {
-                        "Connecting ${resolvedServer.protocol.badgeLabel} (${candIdx + 1}/${candidates.size})..."
+                        "$verb ${resolvedServer.protocol.badgeLabel} (${candIdx + 1}/${candidates.size})..."
+                    } else if (stepStatus == ConnectionStatus.RECONNECTING) {
+                        "Reconnecting ${resolvedServer.protocol.badgeLabel}..."
                     } else {
                         "Validating & starting ${resolvedServer.protocol.badgeLabel}..."
                     },
@@ -382,9 +473,10 @@ class AtNetVpnService : VpnService() {
                     LogStyle.READY_ORANGE,
                 )
                 cleanupActiveTunnel(clearSensitive = false)
+                promoteToForeground("Reconnecting...")
                 VpnRuntimeState.updateTelemetry {
                     it.copy(
-                        status = ConnectionStatus.CONNECTING,
+                        status = ConnectionStatus.RECONNECTING,
                         upSpeedBps = 0L,
                         downSpeedBps = 0L,
                         statusDetail = "Switching server & reconnecting...",
@@ -395,6 +487,7 @@ class AtNetVpnService : VpnService() {
             }
 
             cleanupActiveTunnel(clearSensitive = true)
+            AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
             VpnRuntimeState.updateTelemetry {
                 it.copy(
                     status = ConnectionStatus.ERROR,
@@ -630,7 +723,8 @@ class AtNetVpnService : VpnService() {
             )
         }
         VpnRuntimeState.emitConnectionNotice(ProtocolType.OPENVPN, ping)
-        promoteToForeground("Connected • OpenVPN")
+        connectedSinceMs = System.currentTimeMillis()
+        promoteToForeground("Connected", showChronometer = true)
         serviceScope.launch {
             val ipInfo = PublicIpChecker.fetchPublicIp()
             if (ipInfo != null) {
@@ -650,8 +744,7 @@ class AtNetVpnService : VpnService() {
     ) {
         val isSshSession = resolvedServer.protocol == ProtocolType.SSH
         if (!isSshSession) {
-            val networkType = IpHunterTool.detectNetworkTransportLabel(applicationContext)
-            VpnRuntimeState.log(LogLevel.INFO, "CONNECTED to $networkType", LogStyle.DEFAULT)
+            logNetworkStateChange(showIfUnchanged = true)
             val localIp = IpHunterTool.findLanHotspotIp()
                 ?: IpHunterTool.scanLocalInterfaces().firstOrNull { !it.ipAddress.startsWith("10.245.") }?.ipAddress
             if (!localIp.isNullOrBlank()) {
@@ -708,10 +801,13 @@ class AtNetVpnService : VpnService() {
             VpnRuntimeState.log(LogLevel.INFO, "pdnsd started", LogStyle.DEFAULT)
         }
 
-        val ping = if (resolvedServer.protocol == ProtocolType.V2RAY) {
-            XrayCoreBridge.measureDelay() ?: PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
-        } else {
-            PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
+        val ping = when (resolvedServer.protocol) {
+            ProtocolType.V2RAY ->
+                XrayCoreBridge.measureDelay() ?: PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
+            ProtocolType.HYSTERIA2 ->
+                PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port, timeoutMs = 900)
+            else ->
+                PublicIpChecker.measureTcpLatency(resolvedServer.host, resolvedServer.port)
         }
         VpnRuntimeState.updateTelemetry {
             it.copy(
@@ -721,7 +817,8 @@ class AtNetVpnService : VpnService() {
             )
         }
         VpnRuntimeState.emitConnectionNotice(resolvedServer.protocol, ping)
-        promoteToForeground("Connected • ${resolvedServer.protocol.badgeLabel}")
+        connectedSinceMs = System.currentTimeMillis()
+        promoteToForeground("Connected", showChronometer = true)
 
         serviceScope.launch {
             val ipInfo = PublicIpChecker.fetchPublicIp()
@@ -761,18 +858,19 @@ class AtNetVpnService : VpnService() {
             cleanupActiveTunnel(clearSensitive = false)
             VpnRuntimeState.updateTelemetry {
                 it.copy(
-                    status = ConnectionStatus.CONNECTING,
+                    status = ConnectionStatus.RECONNECTING,
                     upSpeedBps = 0L,
                     downSpeedBps = 0L,
                     statusDetail = "Switching server & reconnecting...",
                 )
             }
+            connectedSinceMs = 0L
             promoteToForeground("Reconnecting...")
             runCatching { previousJob?.cancelAndJoin() }
             if (!userRequestedStop.get() && newAttemptId == connectAttemptCounter.get()) {
                 delay(1200L)
                 if (!userRequestedStop.get() && newAttemptId == connectAttemptCounter.get()) {
-                    connectPipeline(newAttemptId, startIndex = nextStartIndex)
+                    connectPipeline(newAttemptId, startIndex = nextStartIndex, isReconnect = true)
                 }
             }
         }
@@ -926,7 +1024,18 @@ class AtNetVpnService : VpnService() {
                     scope = serviceScope,
                     onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
                     onStatusDetail = { detail ->
-                        VpnRuntimeState.updateTelemetry { it.copy(statusDetail = detail) }
+                        VpnRuntimeState.updateTelemetry {
+                            val nextStatus = if (
+                                detail.contains("Reconnecting", ignoreCase = true) &&
+                                it.status != ConnectionStatus.DISCONNECTED &&
+                                it.status != ConnectionStatus.ERROR
+                            ) {
+                                ConnectionStatus.RECONNECTING
+                            } else {
+                                it.status
+                            }
+                            it.copy(status = nextStatus, statusDetail = detail)
+                        }
                     },
                     onConnectionLost = { reason -> triggerAutoReconnectOnDrop(reason) },
                 )
@@ -1013,6 +1122,21 @@ class AtNetVpnService : VpnService() {
         throw IllegalStateException("Timed out waiting for built-in engine listener on $host:$port")
     }
 
+    private fun stopNativeProcessSafely() {
+        nativeProcessStopping.set(true)
+        val job = nativeProcessJob
+        nativeProcessJob = null
+        val proc = nativeProcess
+        nativeProcess = null
+        runCatching { job?.cancel() }
+        if (proc != null) {
+            runCatching { proc.destroy() }
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            runCatching { proc.outputStream.close() }
+        }
+    }
+
     private fun launchNativeProcess(
         command: List<String>,
         tag: String,
@@ -1020,24 +1144,29 @@ class AtNetVpnService : VpnService() {
         onLine: ((String) -> Unit)? = null,
         onExit: ((Int) -> Unit)? = null,
     ) {
+        stopNativeProcessSafely()
         if (streamRawLogs) {
             VpnRuntimeState.log(LogLevel.PROTOCOL, "Starting $tag tunnel engine", LogStyle.DEFAULT)
         }
         val pb = ProcessBuilder(command).redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = applicationInfo.nativeLibraryDir
         val process = pb.start()
+        val stopping = AtomicBoolean(false)
+        nativeProcessStopping = stopping
         nativeProcess = process
-        serviceScope.launch(Dispatchers.IO) {
-            process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { line ->
-                    onLine?.invoke(line)
-                    if (streamRawLogs) {
-                        VpnRuntimeState.log(LogLevel.PROTOCOL, "$tag: $line", LogStyle.DEFAULT)
-                    }
+        nativeProcessJob = serviceScope.launch(Dispatchers.IO) {
+            readProcessLinesSafely(
+                input = process.inputStream,
+                isStopping = { stopping.get() || !isActive },
+            ) { line ->
+                onLine?.invoke(line)
+                if (streamRawLogs) {
+                    VpnRuntimeState.log(LogLevel.PROTOCOL, "$tag: $line", LogStyle.DEFAULT)
                 }
             }
+            if (stopping.get() || userRequestedStop.get()) return@launch
             val exitCode = runCatching { process.waitFor() }.getOrNull()
-            if (exitCode != null) {
+            if (exitCode != null && !stopping.get() && !userRequestedStop.get()) {
                 onExit?.invoke(exitCode)
                 if (streamRawLogs || exitCode != 0) {
                     VpnRuntimeState.log(LogLevel.WARN, "$tag process exited with code $exitCode", LogStyle.WARNING)
@@ -1071,7 +1200,12 @@ class AtNetVpnService : VpnService() {
     private fun startTelemetryLoop(initialRemainingMillis: Long) {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
-            var remaining = initialRemainingMillis
+            var remaining = initialRemainingMillis.coerceAtLeast(0L) + VpnRuntimeState.consumePendingTimeMillis()
+            lastKnownRemainingMillis = remaining
+            AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
+            VpnRuntimeState.updateTelemetry {
+                it.copy(remainingTimeMillis = remaining)
+            }
             var elapsed = 0L
             while (isActive) {
                 delay(1000L)
@@ -1124,7 +1258,15 @@ class AtNetVpnService : VpnService() {
                 prevUp = upNow
                 prevDown = downNow
 
-                remaining = (remaining - 1000L).coerceAtLeast(0L)
+                val currentStatus = VpnRuntimeState.telemetry.value.status
+                val extraAdMillis = VpnRuntimeState.consumePendingTimeMillis()
+                remaining = VpnRuntimeState.computeNextRemainingMillis(
+                    currentRemainingMillis = remaining,
+                    pendingAddedMillis = extraAdMillis,
+                    status = currentStatus,
+                    tickMillis = 1000L,
+                )
+                lastKnownRemainingMillis = remaining
 
                 VpnRuntimeState.updateTelemetry {
                     it.copy(
@@ -1133,15 +1275,22 @@ class AtNetVpnService : VpnService() {
                         upSpeedBps = upDelta,
                         downSpeedBps = downDelta,
                         durationSeconds = elapsed,
+                        remainingTimeMillis = remaining,
                     )
                 }
+                updateActiveNotification(
+                    statusText = activeNotificationStatus,
+                    bytesIn = downNow,
+                    bytesOut = upNow,
+                    showChronometer = connectedSinceMs > 0L,
+                )
 
                 if (elapsed % 5L == 0L) {
                     val currentPrefs = repository.loadPreferences()
                     repository.savePreferences(currentPrefs.copy(remainingMillis = remaining))
                 }
 
-                if (remaining == 0L) {
+                if (currentStatus == ConnectionStatus.CONNECTED && remaining == 0L) {
                     userRequestedStop.set(true)
                     VpnRuntimeState.log(LogLevel.WARN, "Session time expired. Disconnecting tunnel.")
                     disconnectVpn("Session Expired")
@@ -1166,19 +1315,36 @@ class AtNetVpnService : VpnService() {
         connectJob?.cancel()
         telemetryJob?.cancel()
         cleanupActiveTunnel(clearSensitive = true)
+        val syncedRemaining = if (hadActiveSession && (lastKnownRemainingMillis > 0L || reason == "Session Expired")) {
+            lastKnownRemainingMillis
+        } else {
+            null
+        }
         VpnRuntimeState.updateTelemetry {
             it.copy(
                 status = ConnectionStatus.DISCONNECTED,
                 upSpeedBps = 0L,
                 downSpeedBps = 0L,
                 durationSeconds = 0L,
+                remainingTimeMillis = syncedRemaining ?: it.remainingTimeMillis,
                 statusDetail = reason,
             )
+        }
+        if (syncedRemaining != null) {
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val currentPrefs = repository.loadPreferences()
+                    repository.savePreferences(currentPrefs.copy(remainingMillis = syncedRemaining))
+                }
+            }
         }
         if (hadActiveSession && stoppedProto != ProtocolType.SSH) {
             VpnRuntimeState.log(LogLevel.INFO, "Tunnel closed ($reason)")
         }
+        AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
         activeSessionProtocol = null
+        activeSessionServerName = ""
+        connectedSinceMs = 0L
         stopSelfSafely()
     }
 
@@ -1210,8 +1376,7 @@ class AtNetVpnService : VpnService() {
         runCatching { openVpnRelay?.stop() }
         openVpnRelay = null
         runCatching { XrayCoreBridge.stop() }
-        runCatching { nativeProcess?.destroy() }
-        nativeProcess = null
+        stopNativeProcessSafely()
         runCatching { tunInterface?.close() }
         tunInterface = null
         releaseWakeLock()
@@ -1262,16 +1427,61 @@ class AtNetVpnService : VpnService() {
         }
     }
 
-    private fun promoteToForeground(statusText: String) {
-        val notification = buildNotification(statusText)
+    private fun logNetworkStateChange(showIfUnchanged: Boolean) {
+        val stateLine = runCatching {
+            val networkType = IpHunterTool.detectNetworkTransportLabel(applicationContext)
+            if (networkType.isBlank() || networkType.equals("OFFLINE", ignoreCase = true)) {
+                "not connected"
+            } else {
+                "CONNECTED to $networkType"
+            }
+        }.getOrDefault("not connected")
+        if (showIfUnchanged || stateLine != lastNetworkStateLog) {
+            VpnRuntimeState.log(LogLevel.INFO, stateLine, LogStyle.DEFAULT)
+            lastNetworkStateLog = stateLine
+        }
+    }
+
+    private fun resolveSelectedServerDisplayName(): String {
+        return VpnRuntimeState.telemetry.value.activeServerName.trim()
+            .ifBlank { getString(notificationTitleResId) }
+    }
+
+    private fun promoteToForeground(statusText: String, showChronometer: Boolean = false) {
+        activeNotificationStatus = statusText
+        val t = VpnRuntimeState.telemetry.value
+        val notification = buildNotification(
+            statusText = statusText,
+            bytesIn = totalDown.get().takeIf { it > 0L } ?: t.bytesDown,
+            bytesOut = totalUp.get().takeIf { it > 0L } ?: t.bytesUp,
+            showChronometer = showChronometer,
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
-                NOTIFICATION_ID,
+                notificationId,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
             )
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            startForeground(notificationId, notification)
+        }
+    }
+
+    private fun updateActiveNotification(
+        statusText: String,
+        bytesIn: Long,
+        bytesOut: Long,
+        showChronometer: Boolean,
+    ) {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val notification = buildNotification(
+                statusText = statusText,
+                bytesIn = bytesIn,
+                bytesOut = bytesOut,
+                showChronometer = showChronometer,
+            )
+            nm.notify(notificationId, notification)
         }
     }
 
@@ -1291,7 +1501,7 @@ class AtNetVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channel = NotificationChannel(
-                CHANNEL_ID,
+                notificationChannelId,
                 getString(R.string.vpn_notification_channel_name),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
@@ -1301,7 +1511,12 @@ class AtNetVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(statusText: String): Notification {
+    private fun buildNotification(
+        statusText: String,
+        bytesIn: Long = 0L,
+        bytesOut: Long = 0L,
+        showChronometer: Boolean = false,
+    ): Notification {
         val launchIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
             this,
@@ -1309,30 +1524,136 @@ class AtNetVpnService : VpnService() {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val disconnectIntent = Intent(this, AtNetVpnService::class.java).apply {
+        val reconnectIntent = Intent(this, this::class.java).apply {
+            action = ACTION_RECONNECT
+        }
+        val reconnectPending = PendingIntent.getService(
+            this,
+            notificationId * 10 + 2,
+            reconnectIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val disconnectIntent = Intent(this, this::class.java).apply {
             action = ACTION_DISCONNECT
         }
         val disconnectPending = PendingIntent.getService(
             this,
-            1,
+            notificationId * 10 + 1,
             disconnectIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val content = buildNotificationContent(
+            serverName = activeSessionServerName.ifBlank { VpnRuntimeState.telemetry.value.activeServerName },
+            bytesIn = bytesIn,
+            bytesOut = bytesOut,
+            vpnStatus = statusText,
+            fallbackTitle = getString(notificationTitleResId),
+        )
+
+        return NotificationCompat.Builder(this, notificationChannelId)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(statusText)
+            .setContentTitle(content.title)
+            .setContentText(content.summaryText)
+            .setSubText(content.subText)
+            .setStyle(
+                NotificationCompat.BigTextStyle()
+                    .setBigContentTitle(content.title)
+                    .bigText(content.expandedText),
+            )
             .setContentIntent(pendingIntent)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setLocalOnly(true)
+            .apply {
+                val since = connectedSinceMs
+                if (showChronometer && since > 0L) {
+                    setWhen(since)
+                    setShowWhen(true)
+                    setUsesChronometer(true)
+                } else {
+                    setShowWhen(false)
+                    setUsesChronometer(false)
+                }
+            }
+            .addAction(0, "Reconnect", reconnectPending)
             .addAction(0, "Disconnect", disconnectPending)
             .build()
     }
 
+    data class VpnNotificationContent(
+        val title: String,
+        val summaryText: String,
+        val expandedText: String,
+        val subText: String,
+    )
+
     companion object {
         const val ACTION_CONNECT = "com.example.vpn.ACTION_CONNECT"
         const val ACTION_DISCONNECT = "com.example.vpn.ACTION_DISCONNECT"
-        private const val CHANNEL_ID = "atnet_vpn_tunnel"
-        private const val NOTIFICATION_ID = 1001
+        const val ACTION_RECONNECT = "com.example.vpn.ACTION_RECONNECT"
+
+        fun formatNotificationBytes(bytes: Long): String {
+            val safe = bytes.coerceAtLeast(0L)
+            return when {
+                safe < 1024L -> "$safe B"
+                safe < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
+                safe < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", safe / (1024.0 * 1024.0))
+                else -> String.format(Locale.US, "%.2f GB", safe / (1024.0 * 1024.0 * 1024.0))
+            }
+        }
+
+        fun buildNotificationContent(
+            serverName: String,
+            bytesIn: Long,
+            bytesOut: Long,
+            vpnStatus: String,
+            fallbackTitle: String = "AT NET VPN",
+        ): VpnNotificationContent {
+            val title = serverName.trim().ifBlank { fallbackTitle }
+            val inStr = formatNotificationBytes(bytesIn)
+            val outStr = formatNotificationBytes(bytesOut)
+            val trafficLine = "Bytes In: $inStr  |  Bytes Out: $outStr"
+            val statusLine = "VPN Status: ${vpnStatus.trim().ifBlank { "Disconnected" }}"
+            return VpnNotificationContent(
+                title = title,
+                summaryText = trafficLine,
+                expandedText = "$trafficLine\n$statusLine",
+                subText = statusLine,
+            )
+        }
+
+        fun readProcessLinesSafely(
+            input: InputStream,
+            isStopping: () -> Boolean,
+            onLine: (String) -> Unit,
+        ) {
+            try {
+                input.bufferedReader().use { reader ->
+                    while (!isStopping()) {
+                        val line = reader.readLine() ?: break
+                        if (isStopping()) break
+                        onLine(line)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: InterruptedIOException) {
+                // Expected when the native process stdout pipe is closed on another thread during stop/reconnect
+            } catch (_: IOException) {
+                // Expected when the native process exits or its pipe is torn down
+            }
+        }
+
+        fun serviceClassFor(protocol: ProtocolType): Class<out AtNetVpnService> =
+            when (protocol) {
+                ProtocolType.OPENVPN -> OpenVpnService::class.java
+                ProtocolType.SSH -> SshVpnService::class.java
+                ProtocolType.DNSTT -> DnsttVpnService::class.java
+                ProtocolType.HYSTERIA2 -> UdpHysteriaVpnService::class.java
+                ProtocolType.V2RAY -> V2rayVpnService::class.java
+            }
     }
 }

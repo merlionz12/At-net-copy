@@ -12,9 +12,21 @@ import java.util.Locale
 enum class ConnectionStatus {
     DISCONNECTED,
     CONNECTING,
+    RECONNECTING,
     CONNECTED,
     DISCONNECTING,
     ERROR,
+    ;
+
+    val displayLabel: String
+        get() = when (this) {
+            CONNECTED -> "Connected"
+            CONNECTING -> "Connecting..."
+            RECONNECTING -> "Reconnecting..."
+            DISCONNECTING -> "Disconnecting..."
+            ERROR -> "Error"
+            DISCONNECTED -> "Disconnected"
+        }
 }
 
 enum class LogLevel {
@@ -73,6 +85,7 @@ data class VpnTelemetryState(
     val upSpeedBps: Long = 0L,
     val downSpeedBps: Long = 0L,
     val durationSeconds: Long = 0L,
+    val remainingTimeMillis: Long? = null,
     val statusDetail: String = "Disconnected",
     val nativeCapabilities: NativeCapabilities = NativeCapabilities(),
 )
@@ -267,6 +280,30 @@ object VpnRuntimeState {
         )
         _logs.update { current ->
             (current + entry).takeLast(350)
+        }
+    }
+
+    private val pendingAddedMillis = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun addPendingTimeMillis(deltaMillis: Long) {
+        if (deltaMillis > 0L) {
+            pendingAddedMillis.addAndGet(deltaMillis)
+        }
+    }
+
+    fun consumePendingTimeMillis(): Long = pendingAddedMillis.getAndSet(0L)
+
+    fun computeNextRemainingMillis(
+        currentRemainingMillis: Long,
+        pendingAddedMillis: Long,
+        status: ConnectionStatus,
+        tickMillis: Long = 1000L,
+    ): Long {
+        val withAdBonus = (currentRemainingMillis.coerceAtLeast(0L)) + pendingAddedMillis.coerceAtLeast(0L)
+        return if (status == ConnectionStatus.CONNECTED) {
+            (withAdBonus - tickMillis.coerceAtLeast(0L)).coerceAtLeast(0L)
+        } else {
+            withAdBonus
         }
     }
 

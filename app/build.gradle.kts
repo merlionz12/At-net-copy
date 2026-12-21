@@ -25,7 +25,7 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     ndk {
-      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+      abiFilters += listOf("arm64-v8a", "x86_64")
     }
   }
 
@@ -77,7 +77,6 @@ android {
       useLegacyPackaging = true
       pickFirsts += listOf(
         "lib/arm64-v8a/libgojni.so",
-        "lib/armeabi-v7a/libgojni.so",
         "lib/x86_64/libgojni.so",
       )
     }

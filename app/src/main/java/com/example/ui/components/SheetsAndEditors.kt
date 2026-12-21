@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
@@ -69,11 +70,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -98,6 +101,7 @@ import com.example.ui.theme.MyApplicationTheme
 import com.example.vpn.LogStyle
 import com.example.vpn.NativeCapabilities
 import com.example.vpn.VpnLogEntry
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -432,7 +436,7 @@ fun ServerSelectorSheet(
                                 ?: initialProtocolFilter
                                 ?: allowedProtocols.firstOrNull()
                                 ?: ProtocolType.OPENVPN,
-                            lockedProtocols = if (lockedProtocol != null) setOf(lockedProtocol) else null,
+                            lockedProtocols = null,
                             onPreviewXray = onPreviewXray,
                             onSave = { saved ->
                                 onSaveServer(saved)
@@ -591,12 +595,6 @@ fun TweakSelectorSheet(
         mutableStateOf(initialStartOnCustomSetup)
     }
     var editingTweak by remember { mutableStateOf<TweakProfile?>(null) }
-    var networkFilter by remember { mutableStateOf<String?>(null) }
-    val tags = remember(tweaks) { tweaks.map { it.networkTag }.distinct() }
-
-    val filtered = remember(tweaks, networkFilter) {
-        tweaks.filter { networkFilter == null || it.networkTag == networkFilter }
-    }
 
     if (isCustomSetupMode) {
         BackHandler {
@@ -700,28 +698,7 @@ fun TweakSelectorSheet(
                     }
 
                     Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilterChip(
-                            selected = networkFilter == null,
-                            onClick = { networkFilter = null },
-                            label = { Text("All Networks") },
-                        )
-                        tags.forEach { tag ->
-                            FilterChip(
-                                selected = networkFilter == tag,
-                                onClick = { networkFilter = if (networkFilter == tag) null else tag },
-                                label = { Text(tag) },
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    if (filtered.isEmpty()) {
+                    if (tweaks.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -739,24 +716,18 @@ fun TweakSelectorSheet(
                                     modifier = Modifier.size(36.dp),
                                 )
                                 Text(
-                                    text = if (tweaks.isEmpty()) {
-                                        "No custom payloads or tweaks added yet"
-                                    } else {
-                                        "No tweaks match the filter"
-                                    },
+                                    text = "No custom payloads or tweaks added yet",
                                     style = MaterialTheme.typography.titleMedium,
                                 )
-                                if (tweaks.isEmpty()) {
-                                    Button(
-                                        onClick = {
-                                            editingTweak = null
-                                            isCustomSetupMode = true
-                                        },
-                                    ) {
-                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Add Custom Payload")
-                                    }
+                                Button(
+                                    onClick = {
+                                        editingTweak = null
+                                        isCustomSetupMode = true
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Add Custom Payload")
                                 }
                             }
                         }
@@ -768,7 +739,7 @@ fun TweakSelectorSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             contentPadding = PaddingValues(bottom = 24.dp),
                         ) {
-                            items(filtered, key = { it.id }) { tweak ->
+                            items(tweaks, key = { it.id }) { tweak ->
                                 val isSelected = tweak.id == selectedTweakId
                                 val compatible = activeProtocol in tweak.compatibleProtocols()
                                 Card(
@@ -813,7 +784,9 @@ fun TweakSelectorSheet(
                                                     append(tweak.tunnelType.ifBlank { tweak.setupMode.displayName })
                                                     if (tweak.udpUpMbps != null && tweak.udpDownMbps != null) {
                                                         append(" • ${tweak.udpUpMbps}/${tweak.udpDownMbps} Mbps")
-                                                    } else if (tweak.isSslMode()) {
+                                                    } else if (tweak.isV2rayTweak() && tweak.v2rayTlsEnabled) {
+                                                        append(" • TLS")
+                                                    } else if (tweak.isSslMode() && tweak.tlsVersion.isNotBlank()) {
                                                         append(" • ${tweak.tlsVersion}")
                                                     }
                                                     if (!compatible && !tweak.isV2rayTweak()) append(" (Switches best node)")
@@ -882,6 +855,8 @@ fun LogsAndDiagnosticsDialog(
     @Suppress("UNUSED_VARIABLE")
     val unusedCaps = nativeCaps
     val listState = rememberLazyListState()
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(logs.size) {
         if (logs.isNotEmpty()) {
@@ -919,9 +894,32 @@ fun LogsAndDiagnosticsDialog(
                             Text(
                                 text = "AT NET VPN • Logs",
                                 style = MaterialTheme.typography.titleLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
-                            TextButton(onClick = onClearLogs) {
+                            IconButton(
+                                onClick = {
+                                    if (logs.isNotEmpty()) {
+                                        val exportText = formatLogsForClipboard(logs)
+                                        clipboard.setText(AnnotatedString(exportText))
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Copied ${logs.size} log lines to clipboard")
+                                        }
+                                    }
+                                },
+                                enabled = logs.isNotEmpty(),
+                                modifier = Modifier.testTag("copy_logs_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy Logs",
+                                )
+                            }
+                            TextButton(
+                                onClick = onClearLogs,
+                                modifier = Modifier.testTag("clear_logs_button"),
+                            ) {
                                 Text("CLEAR")
                             }
                         }
@@ -1046,6 +1044,9 @@ fun LogsAndDiagnosticsDialog(
         }
     }
 }
+
+internal fun formatLogsForClipboard(logs: List<VpnLogEntry>): String =
+    logs.joinToString(separator = "\n") { log -> "[${log.timestamp}] ${log.message}" }
 
 internal fun buildFormattedLogText(timestamp: String, message: String): AnnotatedString {
     return buildAnnotatedString {

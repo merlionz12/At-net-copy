@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.example.data.model.ProtocolType
 import com.example.data.model.ServerProfile
 import com.example.data.model.SetupMode
@@ -40,33 +41,46 @@ data class AppPreferences(
 
 class ConfigRepository(private val context: Context) {
 
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    // Legacy JSON files retained strictly for one-time migration and cleanup on reset
     private val serversFile: File get() = File(context.filesDir, "servers.json")
     private val tweaksFile: File get() = File(context.filesDir, "tweaks.json")
     private val prefsFile: File get() = File(context.filesDir, "vpn_prefs.json")
 
+    private fun getString(key: String, default: String = ""): String =
+        prefs.getString(key, default) ?: default
+
     suspend fun loadServers(): List<ServerProfile> = withContext(Dispatchers.IO) {
-        val loaded = if (serversFile.exists()) {
-            runCatching { parseServersJson(serversFile.readText()) }.getOrNull()
+        val raw = if (prefs.contains(KEY_SERVERS_JSON)) {
+            getString(KEY_SERVERS_JSON, "[]")
+        } else if (serversFile.exists()) {
+            runCatching { serversFile.readText() }.getOrNull()
         } else {
             null
         }
+        val loaded = raw?.takeIf { it.isNotBlank() }?.let {
+            runCatching { parseServersJson(it) }.getOrNull()
+        }
         val customOnly = normalizeServerList(loaded.orEmpty().filter { it.isCustom && !it.isAutoSelect })
-        if (!serversFile.exists() || (loaded != null && customOnly.size != loaded.size)) {
+        if (!prefs.contains(KEY_SERVERS_JSON) || (loaded != null && customOnly.size != loaded.size)) {
             saveServersInternal(customOnly)
         }
-        customOnly
+        mergeServers(defaultServers(), customOnly)
     }
 
     suspend fun saveServers(servers: List<ServerProfile>): List<ServerProfile> =
         withContext(Dispatchers.IO) {
             val normalized = normalizeServerList(servers)
-            saveServersInternal(normalized)
-            normalized
+            val customOnly = normalized.filter { it.isCustom }
+            saveServersInternal(customOnly)
+            mergeServers(defaultServers(), customOnly)
         }
 
     suspend fun upsertServer(server: ServerProfile): List<ServerProfile> =
         withContext(Dispatchers.IO) {
-            val current = loadServers().toMutableList()
+            val current = readServersFromPrefsOrEmpty().filter { it.isCustom && !it.isAutoSelect }.toMutableList()
             val customServer = server.copy(isCustom = true, isAutoSelect = false)
             val idx = current.indexOfFirst { it.id == customServer.id }
             if (idx >= 0) {
@@ -79,32 +93,38 @@ class ConfigRepository(private val context: Context) {
 
     suspend fun deleteServer(serverId: String): List<ServerProfile> =
         withContext(Dispatchers.IO) {
-            val current = loadServers().filterNot { it.id == serverId }
+            val current = readServersFromPrefsOrEmpty().filter { it.isCustom && !it.isAutoSelect && it.id != serverId }
             saveServers(current)
         }
 
     suspend fun loadTweaks(): List<TweakProfile> = withContext(Dispatchers.IO) {
-        val loaded = if (tweaksFile.exists()) {
-            runCatching { parseTweaksJson(tweaksFile.readText()) }.getOrNull()
+        val raw = if (prefs.contains(KEY_TWEAKS_JSON)) {
+            getString(KEY_TWEAKS_JSON, "[]")
+        } else if (tweaksFile.exists()) {
+            runCatching { tweaksFile.readText() }.getOrNull()
         } else {
             null
         }
+        val loaded = raw?.takeIf { it.isNotBlank() }?.let {
+            runCatching { parseTweaksJson(it) }.getOrNull()
+        }
         val customOnly = loaded.orEmpty().filter { it.isCustom }
-        if (!tweaksFile.exists() || (loaded != null && customOnly.size != loaded.size)) {
+        if (!prefs.contains(KEY_TWEAKS_JSON) || (loaded != null && customOnly.size != loaded.size)) {
             saveTweaksInternal(customOnly)
         }
-        customOnly
+        mergeTweaks(defaultTweaks(), customOnly)
     }
 
     suspend fun saveTweaks(tweaks: List<TweakProfile>): List<TweakProfile> =
         withContext(Dispatchers.IO) {
-            saveTweaksInternal(tweaks)
-            tweaks
+            val customOnly = tweaks.filter { it.isCustom }
+            saveTweaksInternal(customOnly)
+            mergeTweaks(defaultTweaks(), customOnly)
         }
 
     suspend fun upsertTweak(tweak: TweakProfile): List<TweakProfile> =
         withContext(Dispatchers.IO) {
-            val current = loadTweaks().toMutableList()
+            val current = readTweaksFromPrefsOrEmpty().filter { it.isCustom }.toMutableList()
             val customTweak = tweak.copy(isCustom = true)
             val idx = current.indexOfFirst { it.id == customTweak.id }
             if (idx >= 0) {
@@ -117,80 +137,88 @@ class ConfigRepository(private val context: Context) {
 
     suspend fun deleteTweak(tweakId: String): List<TweakProfile> =
         withContext(Dispatchers.IO) {
-            val current = loadTweaks().filterNot { it.id == tweakId }
+            val current = readTweaksFromPrefsOrEmpty().filter { it.isCustom && it.id != tweakId }
             saveTweaks(current)
         }
 
     suspend fun resetBuiltInDefaultsPreserveCustom(): Pair<List<ServerProfile>, List<TweakProfile>> =
         withContext(Dispatchers.IO) {
-            val customServers = normalizeServerList(loadServers().filter { it.isCustom && !it.isAutoSelect })
-            val customTweaks = loadTweaks().filter { it.isCustom }
-            saveServersInternal(customServers)
-            saveTweaksInternal(customTweaks)
-            customServers to customTweaks
+            val bundled = EncryptedConfigLoader.loadBundledConfig(context)
+            val customServers = normalizeServerList(readServersFromPrefsOrEmpty().filter { it.isCustom && !it.isAutoSelect })
+            val customTweaks = readTweaksFromPrefsOrEmpty().filter { it.isCustom }
+            val mergedServers = mergeServers(bundled.servers, customServers)
+            val mergedTweaks = mergeTweaks(bundled.tweaks, customTweaks)
+            saveServersInternal(customServers, bundled.servers)
+            saveTweaksInternal(customTweaks, bundled.tweaks)
+            val currentPrefs = loadPreferences()
+            if (bundled.configVersion.isNotBlank() && bundled.configVersion != currentPrefs.configVersion) {
+                savePreferencesInternal(currentPrefs.copy(configVersion = bundled.configVersion), bundled.servers, bundled.tweaks)
+            }
+            mergedServers to mergedTweaks
         }
 
     suspend fun loadPreferences(): AppPreferences = withContext(Dispatchers.IO) {
+        val hasPrefsKeys = PREF_FIELD_KEYS.any { prefs.contains(it) }
+        if (hasPrefsKeys) {
+            val fields = PREF_FIELD_KEYS.associateWith { key -> getString(key, "") }
+            return@withContext preferencesFromFieldMap(fields)
+        }
         if (!prefsFile.exists()) return@withContext AppPreferences()
-        runCatching {
+        val migrated = runCatching {
             val obj = JSONObject(prefsFile.readText())
-            val pkgArray = obj.optJSONArray("splitTunnelDisallowedPackages") ?: JSONArray()
-            val pkgs = buildSet {
-                for (i in 0 until pkgArray.length()) {
-                    val pkg = pkgArray.optString(i)
-                    if (pkg.isNotBlank()) add(pkg)
-                }
-            }
-            val routingMode = runCatching {
-                V2rayRoutingMode.valueOf(obj.optString("v2rayRoutingMode", V2rayRoutingMode.BYPASS_LAN.name))
-            }.getOrDefault(V2rayRoutingMode.BYPASS_LAN)
-            AppPreferences(
-                selectedServerId = obj.optString("selectedServerId", ""),
-                selectedTweakId = obj.optString("selectedTweakId", ""),
-                configVersion = obj.optString("configVersion", "6.20"),
-                remainingMillis = obj.optLong("remainingMillis", 3_600_000L),
-                customDnsPrimary = obj.optString("customDnsPrimary", "1.1.1.1"),
-                customDnsSecondary = obj.optString("customDnsSecondary", "8.8.8.8"),
-                udpForwardingEnabled = obj.optBoolean("udpForwardingEnabled", true),
-                wakeLockEnabled = obj.optBoolean("wakeLockEnabled", true),
-                splitTunnelDisallowedPackages = pkgs,
-                v2rayMuxEnabled = obj.optBoolean("v2rayMuxEnabled", false),
-                v2rayMuxConcurrency = obj.optInt("v2rayMuxConcurrency", 8),
-                v2raySniffingEnabled = obj.optBoolean("v2raySniffingEnabled", true),
-                v2rayAllowInsecure = obj.optBoolean("v2rayAllowInsecure", false),
-                v2rayLocalSocksPort = obj.optInt("v2rayLocalSocksPort", 10808),
-                v2rayRoutingMode = routingMode,
-                v2rayDomainStrategy = obj.optString("v2rayDomainStrategy", "IPIfNonMatch"),
+            val pkgStr = obj.optJSONArray("splitTunnelDisallowedPackages")?.let { arr ->
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val pkg = arr.optString(i, "")
+                        if (pkg.isNotBlank()) add(pkg)
+                    }
+                }.joinToString(",")
+            } ?: obj.optString("splitTunnelDisallowedPackages", "")
+            val fields = mapOf(
+                PREF_SELECTED_SERVER_ID to obj.optString("selectedServerId", ""),
+                PREF_SELECTED_TWEAK_ID to obj.optString("selectedTweakId", ""),
+                PREF_CONFIG_VERSION to obj.optString("configVersion", "6.20"),
+                PREF_REMAINING_MILLIS to obj.optString("remainingMillis", "3600000"),
+                PREF_DNS_PRIMARY to obj.optString("customDnsPrimary", "1.1.1.1"),
+                PREF_DNS_SECONDARY to obj.optString("customDnsSecondary", "8.8.8.8"),
+                PREF_UDP_FORWARDING to obj.optString("udpForwardingEnabled", "true"),
+                PREF_WAKE_LOCK to obj.optString("wakeLockEnabled", "true"),
+                PREF_SPLIT_TUNNEL_PKGS to pkgStr,
+                PREF_V2RAY_MUX_ENABLED to obj.optString("v2rayMuxEnabled", "false"),
+                PREF_V2RAY_MUX_CONCURRENCY to obj.optString("v2rayMuxConcurrency", "8"),
+                PREF_V2RAY_SNIFFING to obj.optString("v2raySniffingEnabled", "true"),
+                PREF_V2RAY_ALLOW_INSECURE to obj.optString("v2rayAllowInsecure", "false"),
+                PREF_V2RAY_LOCAL_SOCKS_PORT to obj.optString("v2rayLocalSocksPort", "10808"),
+                PREF_V2RAY_ROUTING_MODE to obj.optString("v2rayRoutingMode", V2rayRoutingMode.BYPASS_LAN.name),
+                PREF_V2RAY_DOMAIN_STRATEGY to obj.optString("v2rayDomainStrategy", "IPIfNonMatch"),
             )
+            preferencesFromFieldMap(fields)
         }.getOrDefault(AppPreferences())
+        savePreferencesInternal(migrated)
+        migrated
     }
 
-    suspend fun savePreferences(prefs: AppPreferences) = withContext(Dispatchers.IO) {
-        val obj = JSONObject()
-            .put("selectedServerId", prefs.selectedServerId)
-            .put("selectedTweakId", prefs.selectedTweakId)
-            .put("configVersion", prefs.configVersion)
-            .put("remainingMillis", prefs.remainingMillis)
-            .put("customDnsPrimary", prefs.customDnsPrimary)
-            .put("customDnsSecondary", prefs.customDnsSecondary)
-            .put("udpForwardingEnabled", prefs.udpForwardingEnabled)
-            .put("wakeLockEnabled", prefs.wakeLockEnabled)
-            .put(
-                "splitTunnelDisallowedPackages",
-                JSONArray().apply { prefs.splitTunnelDisallowedPackages.forEach { put(it) } },
-            )
-            .put("v2rayMuxEnabled", prefs.v2rayMuxEnabled)
-            .put("v2rayMuxConcurrency", prefs.v2rayMuxConcurrency)
-            .put("v2raySniffingEnabled", prefs.v2raySniffingEnabled)
-            .put("v2rayAllowInsecure", prefs.v2rayAllowInsecure)
-            .put("v2rayLocalSocksPort", prefs.v2rayLocalSocksPort)
-            .put("v2rayRoutingMode", prefs.v2rayRoutingMode.name)
-            .put("v2rayDomainStrategy", prefs.v2rayDomainStrategy)
-        prefsFile.writeText(obj.toString(2))
+    suspend fun savePreferences(appPrefs: AppPreferences) = withContext(Dispatchers.IO) {
+        savePreferencesInternal(appPrefs)
+    }
+
+    fun loadActiveServerFromPrefs(): ServerProfile? {
+        val id = getString(SERVER_KEY_PREFIX + "id", "")
+        if (id.isBlank()) return null
+        val fields = SERVER_FIELD_KEYS.associateWith { key -> getString(SERVER_KEY_PREFIX + key, "") }
+        return serverFromFieldMap(fields)
+    }
+
+    fun loadActiveTweakFromPrefs(): TweakProfile? {
+        val id = getString(TWEAK_KEY_PREFIX + "id", "")
+        if (id.isBlank()) return null
+        val fields = TWEAK_FIELD_KEYS.associateWith { key -> getString(TWEAK_KEY_PREFIX + key, "") }
+        return tweakFromFieldMap(fields)
     }
 
     suspend fun clearAllAppData(): Triple<List<ServerProfile>, List<TweakProfile>, AppPreferences> =
         withContext(Dispatchers.IO) {
+            prefs.edit().clear().apply()
             listOf(
                 serversFile,
                 tweaksFile,
@@ -207,198 +235,488 @@ class ConfigRepository(private val context: Context) {
             val defaultPrefs = AppPreferences()
             saveServersInternal(defaultSrv)
             saveTweaksInternal(defaultTwk)
-            savePreferences(defaultPrefs)
+            savePreferencesInternal(defaultPrefs)
             Triple(defaultSrv, defaultTwk, defaultPrefs)
         }
 
     private fun normalizeServerList(input: List<ServerProfile>): List<ServerProfile> =
         input.filterNot { it.isAutoSelect }
 
-    private fun saveServersInternal(servers: List<ServerProfile>) {
-        val array = JSONArray()
-        servers.forEach { array.put(serverToJson(it)) }
-        serversFile.writeText(array.toString(2))
+    private fun mergeServers(
+        bundled: List<ServerProfile>,
+        custom: List<ServerProfile>,
+    ): List<ServerProfile> {
+        val customIds = custom.mapTo(HashSet()) { it.id }
+        return bundled.filterNot { it.id in customIds } + custom
     }
 
-    private fun saveTweaksInternal(tweaks: List<TweakProfile>) {
-        val array = JSONArray()
-        tweaks.forEach { array.put(tweakToJson(it)) }
-        tweaksFile.writeText(array.toString(2))
+    private fun mergeTweaks(
+        bundled: List<TweakProfile>,
+        custom: List<TweakProfile>,
+    ): List<TweakProfile> {
+        val customIds = custom.mapTo(HashSet()) { it.id }
+        return bundled.filterNot { it.id in customIds } + custom
     }
 
-    private fun serverToJson(s: ServerProfile): JSONObject =
-        JSONObject()
-            .put("id", s.id)
-            .put("name", s.name)
-            .put("countryCode", s.countryCode)
-            .put("isAutoSelect", s.isAutoSelect)
-            .put("isCustom", s.isCustom)
-            .put("protocol", s.protocol.name)
-            .put("serverType", s.serverType)
-            .put("host", s.host)
-            .put("port", s.port)
-            .put("tcpPort", s.tcpPort)
-            .put("udpPort", s.udpPort)
-            .put("sslPort", s.sslPort)
-            .put("username", s.username)
-            .put("password", s.password)
-            .put("ovpnRawContent", s.ovpnRawContent)
-            .put("dnsResolver", s.dnsResolver)
-            .put("dohUrl", s.dohUrl)
-            .put("nameserverDomain", s.nameserverDomain)
-            .put("publicKey", s.publicKey)
-            .put("portHoppingRange", s.portHoppingRange)
-            .put("hopIntervalSeconds", s.hopIntervalSeconds)
-            .put("obfsPassword", s.obfsPassword)
-            .put("upMbps", s.upMbps)
-            .put("downMbps", s.downMbps)
-            .put("allowInsecure", s.allowInsecure)
-            .put("fastOpen", s.fastOpen)
-            .put("disableMtuDiscovery", s.disableMtuDiscovery)
-            .put("udpConfigJson", s.udpConfigJson)
-            .put("v2rayRawUri", s.v2rayRawUri)
-            .put("v2rayFullJson", s.v2rayFullJson)
+    private fun savePreferencesInternal(
+        appPrefs: AppPreferences,
+        bundledServers: List<ServerProfile> = defaultServers(),
+        bundledTweaks: List<TweakProfile> = defaultTweaks(),
+    ) {
+        val editor = prefs.edit()
+        preferencesFieldsToMap(appPrefs).forEach { (key, value) ->
+            editor.putString(key, value)
+        }
+        val servers = mergeServers(bundledServers, readServersFromPrefsOrEmpty())
+        val tweaks = mergeTweaks(bundledTweaks, readTweaksFromPrefsOrEmpty())
+        val activeServer = servers.firstOrNull { it.id == appPrefs.selectedServerId }
+        val activeTweak = tweaks.firstOrNull { it.id == appPrefs.selectedTweakId }
+        writeActiveServerToEditor(editor, activeServer)
+        writeActiveTweakToEditor(editor, activeTweak)
+        editor.apply()
+    }
+
+    private fun saveServersInternal(
+        customServers: List<ServerProfile>,
+        bundledServers: List<ServerProfile> = defaultServers(),
+    ) {
+        val array = JSONArray()
+        customServers.forEach { array.put(serverToJson(it)) }
+        val selectedServerId = getString(PREF_SELECTED_SERVER_ID, "")
+        val activeServer = mergeServers(bundledServers, customServers).firstOrNull { it.id == selectedServerId }
+        val editor = prefs.edit()
+        editor.putString(KEY_SERVERS_JSON, array.toString())
+        writeActiveServerToEditor(editor, activeServer)
+        editor.apply()
+    }
+
+    private fun saveTweaksInternal(
+        customTweaks: List<TweakProfile>,
+        bundledTweaks: List<TweakProfile> = defaultTweaks(),
+    ) {
+        val array = JSONArray()
+        customTweaks.forEach { array.put(tweakToJson(it)) }
+        val selectedTweakId = getString(PREF_SELECTED_TWEAK_ID, "")
+        val activeTweak = mergeTweaks(bundledTweaks, customTweaks).firstOrNull { it.id == selectedTweakId }
+        val editor = prefs.edit()
+        editor.putString(KEY_TWEAKS_JSON, array.toString())
+        writeActiveTweakToEditor(editor, activeTweak)
+        editor.apply()
+    }
+
+    private fun writeActiveServerToEditor(
+        editor: SharedPreferences.Editor,
+        server: ServerProfile?,
+    ) {
+        if (server == null) {
+            SERVER_FIELD_KEYS.forEach { key -> editor.putString(SERVER_KEY_PREFIX + key, "") }
+        } else {
+            serverFieldsToMap(server).forEach { (key, value) ->
+                editor.putString(SERVER_KEY_PREFIX + key, value)
+            }
+        }
+    }
+
+    private fun writeActiveTweakToEditor(
+        editor: SharedPreferences.Editor,
+        tweak: TweakProfile?,
+    ) {
+        if (tweak == null) {
+            TWEAK_FIELD_KEYS.forEach { key -> editor.putString(TWEAK_KEY_PREFIX + key, "") }
+        } else {
+            tweakFieldsToMap(tweak).forEach { (key, value) ->
+                editor.putString(TWEAK_KEY_PREFIX + key, value)
+            }
+        }
+    }
+
+    private fun readServersFromPrefsOrEmpty(): List<ServerProfile> {
+        val raw = getString(KEY_SERVERS_JSON, "")
+        if (raw.isBlank()) return emptyList()
+        return runCatching { parseServersJson(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun readTweaksFromPrefsOrEmpty(): List<TweakProfile> {
+        val raw = getString(KEY_TWEAKS_JSON, "")
+        if (raw.isBlank()) return emptyList()
+        return runCatching { parseTweaksJson(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun serverToJson(s: ServerProfile): JSONObject {
+        val obj = JSONObject()
+        serverFieldsToMap(s).forEach { (key, value) -> obj.put(key, value) }
+        return obj
+    }
 
     private fun parseServersJson(raw: String): List<ServerProfile> {
         val arr = JSONArray(raw)
         val list = mutableListOf<ServerProfile>()
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            val proto = runCatching {
-                ProtocolType.valueOf(o.optString("protocol", ProtocolType.HYSTERIA2.name))
-            }.getOrDefault(ProtocolType.HYSTERIA2)
-            val basePort = o.optInt("port", proto.defaultPort)
-            list += ServerProfile(
-                id = o.optString("id"),
-                name = o.optString("name"),
-                countryCode = o.optString("countryCode", "UN"),
-                isAutoSelect = o.optBoolean("isAutoSelect", false),
-                isCustom = o.optBoolean("isCustom", false),
-                protocol = proto,
-                serverType = o.optString("serverType", "WS Server"),
-                host = o.optString("host"),
-                port = basePort,
-                tcpPort = o.optInt("tcpPort", basePort),
-                udpPort = o.optInt("udpPort", 53),
-                sslPort = o.optInt("sslPort", 443),
-                username = o.optString("username"),
-                password = o.optString("password"),
-                ovpnRawContent = o.optString("ovpnRawContent"),
-                dnsResolver = o.optString("dnsResolver", "8.8.8.8"),
-                dohUrl = o.optString("dohUrl"),
-                nameserverDomain = o.optString("nameserverDomain"),
-                publicKey = o.optString("publicKey"),
-                portHoppingRange = o.optString("portHoppingRange"),
-                hopIntervalSeconds = o.optInt("hopIntervalSeconds", 30).coerceIn(5, 3600),
-                obfsPassword = o.optString("obfsPassword"),
-                upMbps = o.optInt("upMbps", 50),
-                downMbps = o.optInt("downMbps", 100),
-                allowInsecure = o.optBoolean("allowInsecure", true),
-                fastOpen = o.optBoolean("fastOpen", false),
-                disableMtuDiscovery = o.optBoolean("disableMtuDiscovery", false),
-                udpConfigJson = o.optString("udpConfigJson"),
-                v2rayRawUri = o.optString("v2rayRawUri"),
-                v2rayFullJson = o.optString("v2rayFullJson"),
-            )
+            val fields = SERVER_FIELD_KEYS.associateWith { key -> o.optString(key, "") }
+            list += serverFromFieldMap(fields)
         }
         return list
     }
 
-    private fun tweakToJson(t: TweakProfile): JSONObject =
-        JSONObject()
-            .put("id", t.id)
-            .put("name", t.name)
-            .put("networkTag", t.networkTag)
-            .put("tweakInfo", t.tweakInfo)
-            .put("tunnelType", t.tunnelType)
-            .put("serverNeed", t.serverNeed)
-            .put("useDefaultProxy", t.useDefaultProxy)
-            .put("targetProtocol", t.targetProtocol?.name ?: "")
-            .put(
-                "supportedProtocols",
-                JSONArray().apply { t.supportedProtocols.forEach { put(it.name) } },
-            )
-            .put("isCustom", t.isCustom)
-            .put("setupMode", t.setupMode.name)
-            .put("autoReplaceHeader", t.autoReplaceHeader)
-            .put("customPayload", t.customPayload)
-            .put("remoteProxyHost", t.remoteProxyHost)
-            .put("remoteProxyPort", t.remoteProxyPort)
-            .put("sniHost", t.sniHost)
-            .put("tlsVersion", t.tlsVersion)
-            .put("wsPath", t.wsPath)
-            .put("wsHost", t.wsHost)
-            .put("v2rayUseUri", t.v2rayUseUri)
-            .put("v2rayUri", t.v2rayUri)
-            .put("v2rayProtocol", t.v2rayProtocol)
-            .put("v2rayUuid", t.v2rayUuid)
-            .put("v2rayNetwork", t.v2rayNetwork)
-            .put("v2rayTlsEnabled", t.v2rayTlsEnabled)
-            .put("v2rayAddress", t.v2rayAddress)
-            .put("v2rayPort", t.v2rayPort)
-            .put("bugDns", t.bugDns)
-            .put("udpUpMbps", t.udpUpMbps ?: -1)
-            .put("udpDownMbps", t.udpDownMbps ?: -1)
-            .put("udpRecvWindowConn", t.udpRecvWindowConn ?: -1L)
+    private fun tweakToJson(t: TweakProfile): JSONObject {
+        val obj = JSONObject()
+        tweakFieldsToMap(t).forEach { (key, value) -> obj.put(key, value) }
+        return obj
+    }
 
     private fun parseTweaksJson(raw: String): List<TweakProfile> {
         val arr = JSONArray(raw)
         val list = mutableListOf<TweakProfile>()
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            val protosArr = o.optJSONArray("supportedProtocols") ?: JSONArray()
-            val protos = buildList {
-                for (j in 0 until protosArr.length()) {
-                    runCatching { ProtocolType.valueOf(protosArr.getString(j)) }
-                        .getOrNull()?.let { add(it) }
-                }
-            }.ifEmpty { ProtocolType.entries }
-            val mode = runCatching {
-                SetupMode.valueOf(o.optString("setupMode", SetupMode.DIRECT.name))
-            }.getOrDefault(SetupMode.DIRECT)
-            val targetProto = o.optString("targetProtocol", "")
-                .takeIf { it.isNotBlank() }
-                ?.let { runCatching { ProtocolType.valueOf(it) }.getOrNull() }
-            list += TweakProfile(
-                id = o.optString("id"),
-                name = o.optString("name"),
-                networkTag = o.optString("networkTag", "Universal"),
-                tweakInfo = o.optString("tweakInfo"),
-                tunnelType = o.optString("tunnelType", "Http/Ws Proxy"),
-                serverNeed = o.optString("serverNeed", "Normal Server"),
-                useDefaultProxy = o.optBoolean("useDefaultProxy", false),
-                targetProtocol = targetProto,
-                supportedProtocols = protos,
-                isCustom = o.optBoolean("isCustom", false),
-                setupMode = mode,
-                autoReplaceHeader = o.optBoolean("autoReplaceHeader", true),
-                customPayload = o.optString("customPayload"),
-                remoteProxyHost = o.optString("remoteProxyHost"),
-                remoteProxyPort = o.optInt("remoteProxyPort", 80),
-                sniHost = o.optString("sniHost"),
-                tlsVersion = o.optString("tlsVersion", TlsVersionOption.TLS_V1_2.displayName)
-                    .ifBlank { TlsVersionOption.TLS_V1_2.displayName },
-                wsPath = o.optString("wsPath", "/"),
-                wsHost = o.optString("wsHost"),
-                v2rayUseUri = o.optBoolean("v2rayUseUri", false),
-                v2rayUri = o.optString("v2rayUri"),
-                v2rayProtocol = o.optString("v2rayProtocol", V2rayProtocolOption.VLESS.protocolKey)
-                    .ifBlank { V2rayProtocolOption.VLESS.protocolKey },
-                v2rayUuid = o.optString("v2rayUuid"),
-                v2rayNetwork = o.optString("v2rayNetwork", "Websocket"),
-                v2rayTlsEnabled = o.optBoolean("v2rayTlsEnabled", true),
-                v2rayAddress = o.optString("v2rayAddress", "[host]"),
-                v2rayPort = o.optInt("v2rayPort", 443),
-                bugDns = o.optString("bugDns"),
-                udpUpMbps = o.optInt("udpUpMbps", -1).takeIf { it > 0 },
-                udpDownMbps = o.optInt("udpDownMbps", -1).takeIf { it > 0 },
-                udpRecvWindowConn = o.optLong("udpRecvWindowConn", -1L).takeIf { it > 0L },
-            )
+            val supportedProtosStr = o.optJSONArray("supportedProtocols")?.let { protosArr ->
+                buildList {
+                    for (j in 0 until protosArr.length()) {
+                        val item = protosArr.optString(j, "")
+                        if (item.isNotBlank()) add(item)
+                    }
+                }.joinToString(",")
+            } ?: o.optString("supportedProtocols", "")
+            val fields = TWEAK_FIELD_KEYS.associateWith { key ->
+                if (key == "supportedProtocols") supportedProtosStr else o.optString(key, "")
+            }
+            list += tweakFromFieldMap(fields)
         }
         return list
     }
 
-    fun defaultServers(): List<ServerProfile> = emptyList()
+    fun defaultServers(): List<ServerProfile> =
+        EncryptedConfigLoader.loadBundledConfig(context).servers
 
-    fun defaultTweaks(): List<TweakProfile> = emptyList()
+    fun defaultTweaks(): List<TweakProfile> =
+        EncryptedConfigLoader.loadBundledConfig(context).tweaks
+
+    companion object {
+        const val PREFS_NAME = "atnetvpn_prefs"
+        const val KEY_SERVERS_JSON = "servers_json"
+        const val KEY_TWEAKS_JSON = "tweaks_json"
+        const val SERVER_KEY_PREFIX = "srv_"
+        const val TWEAK_KEY_PREFIX = "twk_"
+
+        const val PREF_SELECTED_SERVER_ID = "selectedServerId"
+        const val PREF_SELECTED_TWEAK_ID = "selectedTweakId"
+        const val PREF_CONFIG_VERSION = "configVersion"
+        const val PREF_REMAINING_MILLIS = "remainingMillis"
+        const val PREF_DNS_PRIMARY = "customDnsPrimary"
+        const val PREF_DNS_SECONDARY = "customDnsSecondary"
+        const val PREF_UDP_FORWARDING = "udpForwardingEnabled"
+        const val PREF_WAKE_LOCK = "wakeLockEnabled"
+        const val PREF_SPLIT_TUNNEL_PKGS = "splitTunnelDisallowedPackages"
+        const val PREF_V2RAY_MUX_ENABLED = "v2rayMuxEnabled"
+        const val PREF_V2RAY_MUX_CONCURRENCY = "v2rayMuxConcurrency"
+        const val PREF_V2RAY_SNIFFING = "v2raySniffingEnabled"
+        const val PREF_V2RAY_ALLOW_INSECURE = "v2rayAllowInsecure"
+        const val PREF_V2RAY_LOCAL_SOCKS_PORT = "v2rayLocalSocksPort"
+        const val PREF_V2RAY_ROUTING_MODE = "v2rayRoutingMode"
+        const val PREF_V2RAY_DOMAIN_STRATEGY = "v2rayDomainStrategy"
+
+        val PREF_FIELD_KEYS = listOf(
+            PREF_SELECTED_SERVER_ID,
+            PREF_SELECTED_TWEAK_ID,
+            PREF_CONFIG_VERSION,
+            PREF_REMAINING_MILLIS,
+            PREF_DNS_PRIMARY,
+            PREF_DNS_SECONDARY,
+            PREF_UDP_FORWARDING,
+            PREF_WAKE_LOCK,
+            PREF_SPLIT_TUNNEL_PKGS,
+            PREF_V2RAY_MUX_ENABLED,
+            PREF_V2RAY_MUX_CONCURRENCY,
+            PREF_V2RAY_SNIFFING,
+            PREF_V2RAY_ALLOW_INSECURE,
+            PREF_V2RAY_LOCAL_SOCKS_PORT,
+            PREF_V2RAY_ROUTING_MODE,
+            PREF_V2RAY_DOMAIN_STRATEGY,
+        )
+
+        val SERVER_FIELD_KEYS = listOf(
+            "id",
+            "name",
+            "countryCode",
+            "isAutoSelect",
+            "isCustom",
+            "protocol",
+            "serverType",
+            "host",
+            "port",
+            "tcpPort",
+            "udpPort",
+            "sslPort",
+            "username",
+            "password",
+            "ovpnRawContent",
+            "dnsResolver",
+            "dohUrl",
+            "nameserverDomain",
+            "publicKey",
+            "portHoppingRange",
+            "hopIntervalSeconds",
+            "obfsPassword",
+            "upMbps",
+            "downMbps",
+            "allowInsecure",
+            "fastOpen",
+            "disableMtuDiscovery",
+            "udpConfigJson",
+            "v2rayRawUri",
+            "v2rayFullJson",
+        )
+
+        val TWEAK_FIELD_KEYS = listOf(
+            "id",
+            "name",
+            "networkTag",
+            "tweakInfo",
+            "tunnelType",
+            "serverNeed",
+            "useDefaultProxy",
+            "targetProtocol",
+            "supportedProtocols",
+            "isCustom",
+            "setupMode",
+            "autoReplaceHeader",
+            "customPayload",
+            "remoteProxyHost",
+            "remoteProxyPort",
+            "sniHost",
+            "tlsVersion",
+            "wsPath",
+            "wsHost",
+            "v2rayUseUri",
+            "v2rayUri",
+            "v2rayProtocol",
+            "v2rayUuid",
+            "v2rayNetwork",
+            "v2rayTlsEnabled",
+            "v2rayAddress",
+            "v2rayPort",
+            "bugDns",
+            "udpUpMbps",
+            "udpDownMbps",
+            "udpRecvWindowConn",
+        )
+
+        internal fun preferencesFieldsToMap(p: AppPreferences): Map<String, String> = mapOf(
+            PREF_SELECTED_SERVER_ID to p.selectedServerId,
+            PREF_SELECTED_TWEAK_ID to p.selectedTweakId,
+            PREF_CONFIG_VERSION to p.configVersion,
+            PREF_REMAINING_MILLIS to p.remainingMillis.toString(),
+            PREF_DNS_PRIMARY to p.customDnsPrimary,
+            PREF_DNS_SECONDARY to p.customDnsSecondary,
+            PREF_UDP_FORWARDING to p.udpForwardingEnabled.toString(),
+            PREF_WAKE_LOCK to p.wakeLockEnabled.toString(),
+            PREF_SPLIT_TUNNEL_PKGS to p.splitTunnelDisallowedPackages.joinToString(","),
+            PREF_V2RAY_MUX_ENABLED to p.v2rayMuxEnabled.toString(),
+            PREF_V2RAY_MUX_CONCURRENCY to p.v2rayMuxConcurrency.toString(),
+            PREF_V2RAY_SNIFFING to p.v2raySniffingEnabled.toString(),
+            PREF_V2RAY_ALLOW_INSECURE to p.v2rayAllowInsecure.toString(),
+            PREF_V2RAY_LOCAL_SOCKS_PORT to p.v2rayLocalSocksPort.toString(),
+            PREF_V2RAY_ROUTING_MODE to p.v2rayRoutingMode.name,
+            PREF_V2RAY_DOMAIN_STRATEGY to p.v2rayDomainStrategy,
+        )
+
+        internal fun preferencesFromFieldMap(fields: Map<String, String>): AppPreferences {
+            fun str(key: String, def: String = ""): String =
+                fields[key]?.takeIf { it.isNotEmpty() } ?: def
+
+            val pkgs = fields[PREF_SPLIT_TUNNEL_PKGS]
+                .orEmpty()
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val routingMode = runCatching {
+                V2rayRoutingMode.valueOf(str(PREF_V2RAY_ROUTING_MODE, V2rayRoutingMode.BYPASS_LAN.name))
+            }.getOrDefault(V2rayRoutingMode.BYPASS_LAN)
+
+            return AppPreferences(
+                selectedServerId = fields[PREF_SELECTED_SERVER_ID].orEmpty(),
+                selectedTweakId = fields[PREF_SELECTED_TWEAK_ID].orEmpty(),
+                configVersion = str(PREF_CONFIG_VERSION, "6.20"),
+                remainingMillis = fields[PREF_REMAINING_MILLIS]?.toLongOrNull() ?: 3_600_000L,
+                customDnsPrimary = str(PREF_DNS_PRIMARY, "1.1.1.1"),
+                customDnsSecondary = str(PREF_DNS_SECONDARY, "8.8.8.8"),
+                udpForwardingEnabled = fields[PREF_UDP_FORWARDING]?.toBooleanStrictOrNull() ?: true,
+                wakeLockEnabled = fields[PREF_WAKE_LOCK]?.toBooleanStrictOrNull() ?: true,
+                splitTunnelDisallowedPackages = pkgs,
+                v2rayMuxEnabled = fields[PREF_V2RAY_MUX_ENABLED]?.toBooleanStrictOrNull() ?: false,
+                v2rayMuxConcurrency = fields[PREF_V2RAY_MUX_CONCURRENCY]?.toIntOrNull() ?: 8,
+                v2raySniffingEnabled = fields[PREF_V2RAY_SNIFFING]?.toBooleanStrictOrNull() ?: true,
+                v2rayAllowInsecure = fields[PREF_V2RAY_ALLOW_INSECURE]?.toBooleanStrictOrNull() ?: false,
+                v2rayLocalSocksPort = fields[PREF_V2RAY_LOCAL_SOCKS_PORT]?.toIntOrNull() ?: 10808,
+                v2rayRoutingMode = routingMode,
+                v2rayDomainStrategy = str(PREF_V2RAY_DOMAIN_STRATEGY, "IPIfNonMatch"),
+            )
+        }
+
+        internal fun serverFieldsToMap(s: ServerProfile): Map<String, String> = mapOf(
+            "id" to s.id,
+            "name" to s.name,
+            "countryCode" to s.countryCode,
+            "isAutoSelect" to s.isAutoSelect.toString(),
+            "isCustom" to s.isCustom.toString(),
+            "protocol" to s.protocol.name,
+            "serverType" to s.serverType,
+            "host" to s.host,
+            "port" to s.port.toString(),
+            "tcpPort" to s.tcpPort.toString(),
+            "udpPort" to s.udpPort.toString(),
+            "sslPort" to s.sslPort.toString(),
+            "username" to s.username,
+            "password" to s.password,
+            "ovpnRawContent" to s.ovpnRawContent,
+            "dnsResolver" to s.dnsResolver,
+            "dohUrl" to s.dohUrl,
+            "nameserverDomain" to s.nameserverDomain,
+            "publicKey" to s.publicKey,
+            "portHoppingRange" to s.portHoppingRange,
+            "hopIntervalSeconds" to s.hopIntervalSeconds.toString(),
+            "obfsPassword" to s.obfsPassword,
+            "upMbps" to s.upMbps.toString(),
+            "downMbps" to s.downMbps.toString(),
+            "allowInsecure" to s.allowInsecure.toString(),
+            "fastOpen" to s.fastOpen.toString(),
+            "disableMtuDiscovery" to s.disableMtuDiscovery.toString(),
+            "udpConfigJson" to s.udpConfigJson,
+            "v2rayRawUri" to s.v2rayRawUri,
+            "v2rayFullJson" to s.v2rayFullJson,
+        )
+
+        internal fun serverFromFieldMap(fields: Map<String, String>): ServerProfile {
+            fun str(key: String, def: String = ""): String =
+                fields[key]?.takeIf { it.isNotEmpty() } ?: def
+
+            val proto = runCatching {
+                ProtocolType.valueOf(str("protocol", ProtocolType.HYSTERIA2.name))
+            }.getOrDefault(ProtocolType.HYSTERIA2)
+            val basePort = fields["port"]?.toIntOrNull() ?: proto.defaultPort
+
+            return ServerProfile(
+                id = fields["id"].orEmpty(),
+                name = fields["name"].orEmpty(),
+                countryCode = str("countryCode", "UN"),
+                isAutoSelect = fields["isAutoSelect"]?.toBooleanStrictOrNull() ?: false,
+                isCustom = fields["isCustom"]?.toBooleanStrictOrNull() ?: false,
+                protocol = proto,
+                serverType = str("serverType", "WS Server"),
+                host = fields["host"].orEmpty(),
+                port = basePort,
+                tcpPort = fields["tcpPort"]?.toIntOrNull() ?: basePort,
+                udpPort = fields["udpPort"]?.toIntOrNull() ?: 53,
+                sslPort = fields["sslPort"]?.toIntOrNull() ?: 443,
+                username = fields["username"].orEmpty(),
+                password = fields["password"].orEmpty(),
+                ovpnRawContent = fields["ovpnRawContent"].orEmpty(),
+                dnsResolver = str("dnsResolver", "8.8.8.8"),
+                dohUrl = fields["dohUrl"].orEmpty(),
+                nameserverDomain = fields["nameserverDomain"].orEmpty(),
+                publicKey = fields["publicKey"].orEmpty(),
+                portHoppingRange = fields["portHoppingRange"].orEmpty(),
+                hopIntervalSeconds = (fields["hopIntervalSeconds"]?.toIntOrNull() ?: 30).coerceIn(5, 3600),
+                obfsPassword = fields["obfsPassword"].orEmpty(),
+                upMbps = fields["upMbps"]?.toIntOrNull() ?: 50,
+                downMbps = fields["downMbps"]?.toIntOrNull() ?: 100,
+                allowInsecure = fields["allowInsecure"]?.toBooleanStrictOrNull() ?: true,
+                fastOpen = fields["fastOpen"]?.toBooleanStrictOrNull() ?: false,
+                disableMtuDiscovery = fields["disableMtuDiscovery"]?.toBooleanStrictOrNull() ?: false,
+                udpConfigJson = fields["udpConfigJson"].orEmpty(),
+                v2rayRawUri = fields["v2rayRawUri"].orEmpty(),
+                v2rayFullJson = fields["v2rayFullJson"].orEmpty(),
+            )
+        }
+
+        internal fun tweakFieldsToMap(t: TweakProfile): Map<String, String> = mapOf(
+            "id" to t.id,
+            "name" to t.name,
+            "networkTag" to t.networkTag,
+            "tweakInfo" to t.tweakInfo,
+            "tunnelType" to t.tunnelType,
+            "serverNeed" to t.serverNeed,
+            "useDefaultProxy" to t.useDefaultProxy.toString(),
+            "targetProtocol" to (t.targetProtocol?.name ?: ""),
+            "supportedProtocols" to t.supportedProtocols.joinToString(",") { it.name },
+            "isCustom" to t.isCustom.toString(),
+            "setupMode" to t.setupMode.name,
+            "autoReplaceHeader" to t.autoReplaceHeader.toString(),
+            "customPayload" to t.customPayload,
+            "remoteProxyHost" to t.remoteProxyHost,
+            "remoteProxyPort" to t.remoteProxyPort.toString(),
+            "sniHost" to t.sniHost,
+            "tlsVersion" to t.tlsVersion,
+            "wsPath" to t.wsPath,
+            "wsHost" to t.wsHost,
+            "v2rayUseUri" to t.v2rayUseUri.toString(),
+            "v2rayUri" to t.v2rayUri,
+            "v2rayProtocol" to t.v2rayProtocol,
+            "v2rayUuid" to t.v2rayUuid,
+            "v2rayNetwork" to t.v2rayNetwork,
+            "v2rayTlsEnabled" to t.v2rayTlsEnabled.toString(),
+            "v2rayAddress" to t.v2rayAddress,
+            "v2rayPort" to t.v2rayPort.toString(),
+            "bugDns" to t.bugDns,
+            "udpUpMbps" to (t.udpUpMbps?.toString() ?: ""),
+            "udpDownMbps" to (t.udpDownMbps?.toString() ?: ""),
+            "udpRecvWindowConn" to (t.udpRecvWindowConn?.toString() ?: ""),
+        )
+
+        internal fun tweakFromFieldMap(fields: Map<String, String>): TweakProfile {
+            fun str(key: String, def: String = ""): String =
+                fields[key]?.takeIf { it.isNotEmpty() } ?: def
+
+            val protos = fields["supportedProtocols"]
+                .orEmpty()
+                .split(',')
+                .mapNotNull { token ->
+                    val clean = token.trim()
+                    if (clean.isEmpty()) null else runCatching { ProtocolType.valueOf(clean) }.getOrNull()
+                }
+                .ifEmpty { ProtocolType.entries }
+            val mode = runCatching {
+                SetupMode.valueOf(str("setupMode", SetupMode.DIRECT.name))
+            }.getOrDefault(SetupMode.DIRECT)
+            val targetProto = fields["targetProtocol"]
+                ?.takeIf { it.isNotBlank() }
+                ?.let { runCatching { ProtocolType.valueOf(it.trim()) }.getOrNull() }
+
+            return TweakProfile(
+                id = fields["id"].orEmpty(),
+                name = fields["name"].orEmpty(),
+                networkTag = str("networkTag", "Universal"),
+                tweakInfo = fields["tweakInfo"].orEmpty(),
+                tunnelType = str("tunnelType", "Http/Ws Proxy"),
+                serverNeed = str("serverNeed", "Normal Server"),
+                useDefaultProxy = fields["useDefaultProxy"]?.toBooleanStrictOrNull() ?: false,
+                targetProtocol = targetProto,
+                supportedProtocols = protos,
+                isCustom = fields["isCustom"]?.toBooleanStrictOrNull() ?: false,
+                setupMode = mode,
+                autoReplaceHeader = fields["autoReplaceHeader"]?.toBooleanStrictOrNull() ?: true,
+                customPayload = fields["customPayload"].orEmpty(),
+                remoteProxyHost = fields["remoteProxyHost"].orEmpty(),
+                remoteProxyPort = fields["remoteProxyPort"]?.toIntOrNull() ?: 80,
+                sniHost = fields["sniHost"].orEmpty(),
+                tlsVersion = fields["tlsVersion"]?.takeIf { it.isNotBlank() } ?: TlsVersionOption.TLS_V1_2.displayName,
+                wsPath = str("wsPath", "/"),
+                wsHost = fields["wsHost"].orEmpty(),
+                v2rayUseUri = fields["v2rayUseUri"]?.toBooleanStrictOrNull() ?: false,
+                v2rayUri = fields["v2rayUri"].orEmpty(),
+                v2rayProtocol = fields["v2rayProtocol"]?.takeIf { it.isNotBlank() } ?: V2rayProtocolOption.VLESS.protocolKey,
+                v2rayUuid = fields["v2rayUuid"].orEmpty(),
+                v2rayNetwork = str("v2rayNetwork", "Websocket"),
+                v2rayTlsEnabled = fields["v2rayTlsEnabled"]?.toBooleanStrictOrNull() ?: true,
+                v2rayAddress = str("v2rayAddress", "[host]"),
+                v2rayPort = fields["v2rayPort"]?.toIntOrNull() ?: 443,
+                bugDns = fields["bugDns"].orEmpty(),
+                udpUpMbps = fields["udpUpMbps"]?.toIntOrNull()?.takeIf { it > 0 },
+                udpDownMbps = fields["udpDownMbps"]?.toIntOrNull()?.takeIf { it > 0 },
+                udpRecvWindowConn = fields["udpRecvWindowConn"]?.toLongOrNull()?.takeIf { it > 0L },
+            )
+        }
+    }
 }

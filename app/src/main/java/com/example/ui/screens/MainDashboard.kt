@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileCopy
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCode2
@@ -93,6 +94,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
@@ -194,6 +196,19 @@ fun AtNetVpnDashboard(
         }
     }
 
+    val areSelectorsLocked = hideLogoOnConnect ||
+        telemetry.status == ConnectionStatus.CONNECTING ||
+        telemetry.status == ConnectionStatus.RECONNECTING ||
+        telemetry.status == ConnectionStatus.CONNECTED ||
+        telemetry.status == ConnectionStatus.DISCONNECTING
+
+    LaunchedEffect(areSelectorsLocked) {
+        if (areSelectorsLocked) {
+            showServerSheet = false
+            showTweakSheet = false
+        }
+    }
+
     LaunchedEffect(telemetry.status) {
         when (telemetry.status) {
             ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR -> {
@@ -202,6 +217,7 @@ fun AtNetVpnDashboard(
                 upHistory = List(14) { 0L }
             }
             ConnectionStatus.CONNECTING,
+            ConnectionStatus.RECONNECTING,
             ConnectionStatus.CONNECTED,
             ConnectionStatus.DISCONNECTING,
             -> {
@@ -490,6 +506,7 @@ fun AtNetVpnDashboard(
                     // World Map + 3D Telemetry Graph (active on connect) + Emblem + Build 1.4 Pill
                     val isGraphActive = hideLogoOnConnect ||
                         telemetry.status == ConnectionStatus.CONNECTING ||
+                        telemetry.status == ConnectionStatus.RECONNECTING ||
                         telemetry.status == ConnectionStatus.CONNECTED ||
                         telemetry.status == ConnectionStatus.DISCONNECTING
                     Box(
@@ -512,7 +529,8 @@ fun AtNetVpnDashboard(
                                 downSamples = downHistory,
                                 upSamples = upHistory,
                                 isConnected = telemetry.status == ConnectionStatus.CONNECTED,
-                                isConnecting = telemetry.status == ConnectionStatus.CONNECTING,
+                                isConnecting = telemetry.status == ConnectionStatus.CONNECTING ||
+                                    telemetry.status == ConnectionStatus.RECONNECTING,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .testTag("hero_3d_graph"),
@@ -637,18 +655,15 @@ fun AtNetVpnDashboard(
                     val statusColor by animateColorAsState(
                         targetValue = when (telemetry.status) {
                             ConnectionStatus.CONNECTED -> StatusConnectedGreen
-                            ConnectionStatus.CONNECTING, ConnectionStatus.DISCONNECTING -> StatusConnectingAmber
+                            ConnectionStatus.CONNECTING,
+                            ConnectionStatus.RECONNECTING,
+                            ConnectionStatus.DISCONNECTING,
+                            -> StatusConnectingAmber
                             ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR -> StatusDisconnectedRed
                         },
                         label = "statusColor",
                     )
-                    val statusLabel = when (telemetry.status) {
-                        ConnectionStatus.CONNECTED -> "Connected"
-                        ConnectionStatus.CONNECTING -> "Connecting..."
-                        ConnectionStatus.DISCONNECTING -> "Disconnecting..."
-                        ConnectionStatus.ERROR -> "Error"
-                        ConnectionStatus.DISCONNECTED -> "Disconnected"
-                    }
+                    val statusLabel = telemetry.status.displayLabel
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -757,10 +772,13 @@ fun AtNetVpnDashboard(
                                     )
                                 }
                             },
+                            enabled = !areSelectorsLocked,
                             onClick = {
-                                serverSheetInitialFilter = null
-                                serverSheetStartOnAdd = false
-                                showServerSheet = true
+                                if (!areSelectorsLocked) {
+                                    serverSheetInitialFilter = null
+                                    serverSheetStartOnAdd = false
+                                    showServerSheet = true
+                                }
                             },
                         )
 
@@ -777,9 +795,9 @@ fun AtNetVpnDashboard(
                             selectedTweak.isV2rayTweak() -> buildString {
                                 append("V2ray • ")
                                 append(if (selectedTweak.v2rayUseUri) "URI" else selectedTweak.v2rayNetwork)
-                                if (selectedTweak.v2rayTlsEnabled) append(" • ${selectedTweak.tlsVersion}")
+                                if (selectedTweak.v2rayTlsEnabled) append(" • TLS")
                             }
-                            selectedTweak.isSslMode() ->
+                            selectedTweak.isSslMode() && selectedTweak.tlsVersion.isNotBlank() ->
                                 "${selectedTweak.networkTag} • ${selectedTweak.setupMode.displayName} • ${selectedTweak.tlsVersion}"
                             else -> "${selectedTweak.networkTag} • ${selectedTweak.setupMode.displayName}"
                         },
@@ -818,9 +836,12 @@ fun AtNetVpnDashboard(
                                 }
                             }
                         },
+                        enabled = !areSelectorsLocked,
                         onClick = {
-                            tweakSheetStartOnCustom = false
-                            showTweakSheet = true
+                            if (!areSelectorsLocked) {
+                                tweakSheetStartOnCustom = false
+                                showTweakSheet = true
+                            }
                         },
                     )
 
@@ -852,8 +873,10 @@ fun AtNetVpnDashboard(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                val displayedRemainingMillis =
+                                    telemetry.remainingTimeMillis ?: uiState.preferences.remainingMillis
                                 Text(
-                                    text = formatDdHhMmSs(uiState.preferences.remainingMillis),
+                                    text = formatDdHhMmSs(displayedRemainingMillis),
                                     fontFamily = JetBrainsMono,
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
@@ -911,6 +934,7 @@ fun AtNetVpnDashboard(
                                     }
                                     else -> {
                                         hideLogoOnConnect = true
+                                        viewModel.dismissTimerNotification()
                                         onRequestConnect()
                                     }
                                 }
@@ -959,7 +983,7 @@ fun AtNetVpnDashboard(
         }
     }
 
-    if (showServerSheet && !uiState.isV2rayMode) {
+    if (showServerSheet && !uiState.isV2rayMode && !areSelectorsLocked) {
         ServerSelectorSheet(
             servers = uiState.servers,
             selectedServerId = uiState.preferences.selectedServerId,
@@ -987,7 +1011,7 @@ fun AtNetVpnDashboard(
         )
     }
 
-    if (showTweakSheet) {
+    if (showTweakSheet && !areSelectorsLocked) {
         TweakSelectorSheet(
             tweaks = uiState.tweaks,
             selectedTweakId = uiState.preferences.selectedTweakId,
@@ -1271,17 +1295,19 @@ private fun SelectorCard(
     title: String,
     subtitle: String,
     leadingIcon: @Composable () -> Unit,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.6f)
             .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .testTag(testTag),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (enabled) 3.dp else 1.dp),
     ) {
         Row(
             modifier = Modifier
@@ -1308,10 +1334,10 @@ private fun SelectorCard(
                 )
             }
             Icon(
-                imageVector = Icons.Rounded.ExpandMore,
-                contentDescription = "Expand Selector",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(28.dp),
+                imageVector = if (enabled) Icons.Rounded.ExpandMore else Icons.Rounded.Lock,
+                contentDescription = if (enabled) "Expand Selector" else "Locked while connected",
+                tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(if (enabled) 28.dp else 20.dp),
             )
         }
     }
@@ -1334,7 +1360,9 @@ private fun PowerStartStopButton(
     )
 
     val isConnected = status == ConnectionStatus.CONNECTED
-    val isConnecting = status == ConnectionStatus.CONNECTING || status == ConnectionStatus.DISCONNECTING
+    val isConnecting = status == ConnectionStatus.CONNECTING ||
+        status == ConnectionStatus.RECONNECTING ||
+        status == ConnectionStatus.DISCONNECTING
     val iconColor = when {
         isConnected -> StatusConnectedGreen
         isConnecting -> StatusConnectingAmber

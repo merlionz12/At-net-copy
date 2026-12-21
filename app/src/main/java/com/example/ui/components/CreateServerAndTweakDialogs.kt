@@ -6,7 +6,6 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -30,8 +29,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,7 +46,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -86,13 +82,13 @@ import com.example.data.model.TunnelType
 import com.example.data.model.TweakProfile
 import com.example.data.model.V2rayNetworkType
 import com.example.data.model.V2rayProtocolOption
+import com.example.data.repository.FormDraftPrefs
 import com.example.ui.theme.DarkInkPrimary
 import com.example.ui.theme.DarkInkSecondary
 import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
-import com.example.vpn.UdpHysteriaEngine
-import org.json.JSONObject
+import com.example.vpn.UdpConfigValidator
 import java.util.UUID
 
 internal val DarkDialogSurface = Color(0xFF141B16)
@@ -124,29 +120,6 @@ private fun darkOutlinedTextFieldColors() = OutlinedTextFieldDefaults.colors(
     disabledLabelColor = DarkInkSecondary.copy(alpha = 0.6f),
     focusedTrailingIconColor = DarkInkSecondary,
     unfocusedTrailingIconColor = DarkInkSecondary,
-)
-
-private val SERVER_TYPES = listOf(
-    "WS Server",
-    "Cloudfront",
-    "Alibaba",
-    "CF Worker",
-    "GCP",
-    "Fastly",
-    "XHTTP",
-)
-
-private val FLAG_OPTIONS = listOf(
-    "🇸🇬 SG" to "SG",
-    "🇺🇸 US" to "US",
-    "🇯🇵 JP" to "JP",
-    "🇵🇭 PH" to "PH",
-    "🇩🇪 DE" to "DE",
-    "🇬🇧 UK" to "UK",
-    "🇳🇱 NL" to "NL",
-    "🇨🇦 CA" to "CA",
-    "🇦🇺 AU" to "AU",
-    "🌐 UN" to "UN",
 )
 
 private const val DEFAULT_HTTP_WS_PAYLOAD =
@@ -237,19 +210,11 @@ private enum class TweakProtocolCategory(val displayName: String) {
     }
 }
 
-private val SERVER_PROTOCOL_PILLS = listOf(
-    ProtocolType.SSH to "SSH",
-    ProtocolType.DNSTT to "DNSTT",
-    ProtocolType.HYSTERIA2 to "UDP HYSTERIA",
-    ProtocolType.OPENVPN to "OPENVPN",
-    ProtocolType.V2RAY to "V2RAY",
-)
-
-private data class InitialServerFields(
+internal data class InitialServerFields(
     val serverName: String,
     val subname: String,
     val host: String,
-    val selectedFlag: Pair<String, String>?,
+    val countryCode: String,
     val tcpPortText: String,
     val udpPortText: String,
     val sslPortText: String,
@@ -270,7 +235,6 @@ private data class InitialServerFields(
     val allowInsecure: Boolean,
     val fastOpen: Boolean,
     val udpConfigJson: String,
-    val showAdvancedUdp: Boolean,
     val v2rayUri: String,
     val v2rayJsonPreview: String,
 )
@@ -294,11 +258,6 @@ private fun buildInitialServerFields(
     } else {
         ""
     }
-    val flag = if (srv != null) {
-        FLAG_OPTIONS.firstOrNull { it.second.equals(srv.countryCode, ignoreCase = true) }
-    } else {
-        null
-    }
     val parsedUser = if (srv != null && srv.username.isBlank() && srv.password.contains(':')) {
         srv.password.substringBefore(':')
     } else {
@@ -313,7 +272,7 @@ private fun buildInitialServerFields(
         serverName = srv?.name.orEmpty(),
         subname = sub,
         host = rawHost,
-        selectedFlag = flag,
+        countryCode = srv?.countryCode?.ifBlank { "UN" } ?: "UN",
         tcpPortText = (srv?.tcpPort ?: 110).toString(),
         udpPortText = (srv?.udpPort ?: 53).toString(),
         sslPortText = (srv?.sslPort ?: 443).toString(),
@@ -334,7 +293,6 @@ private fun buildInitialServerFields(
         allowInsecure = srv?.allowInsecure ?: true,
         fastOpen = srv?.fastOpen ?: false,
         udpConfigJson = srv?.udpConfigJson.orEmpty(),
-        showAdvancedUdp = srv?.udpConfigJson?.isNotBlank() == true,
         v2rayUri = srv?.v2rayRawUri.orEmpty(),
         v2rayJsonPreview = srv?.v2rayFullJson.orEmpty(),
     )
@@ -352,31 +310,40 @@ fun ServerSetupForm(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val editKey = editingServer?.id
+    val draftPrefs = remember(context) { FormDraftPrefs(context) }
+    val savedDraft = remember(editKey) {
+        if (editingServer == null) draftPrefs.loadServerDraft() else emptyMap()
+    }
+    fun saveDraft(key: String, value: String) {
+        if (editingServer == null) {
+            draftPrefs.saveServerDraftField(key, value)
+        }
+    }
 
     val allowedPillProtocols = remember(lockedProtocols) {
         if (lockedProtocols.isNullOrEmpty()) {
-            SERVER_PROTOCOL_PILLS
+            ADD_SERVER_PROTOCOL_PILLS
         } else {
-            SERVER_PROTOCOL_PILLS.filter { it.first in lockedProtocols }.ifEmpty { SERVER_PROTOCOL_PILLS }
+            ADD_SERVER_PROTOCOL_PILLS.filter { it.first in lockedProtocols }.ifEmpty { ADD_SERVER_PROTOCOL_PILLS }
         }
     }
     val resolvedInitialProtocol = remember(editKey, initialProtocol, allowedPillProtocols) {
-        val candidate = editingServer?.protocol ?: initialProtocol
-        if (allowedPillProtocols.any { it.first == candidate }) {
-            candidate
-        } else {
-            allowedPillProtocols.first().first
-        }
+        resolveAddServerInitialProtocol(
+            editingServer = editingServer,
+            requestedProtocol = initialProtocol,
+            draftProtocolName = savedDraft[FormDraftPrefs.SRV_PROTOCOL].orEmpty(),
+            allowedProtocols = allowedPillProtocols,
+        )
     }
     val init = remember(editKey, resolvedInitialProtocol) {
-        buildInitialServerFields(editingServer, resolvedInitialProtocol)
+        val base = buildInitialServerFields(editingServer, resolvedInitialProtocol)
+        if (editingServer == null) applyServerDraftToInitialFields(base, savedDraft) else base
     }
 
     var selectedProtocol by remember(editKey, resolvedInitialProtocol) { mutableStateOf(resolvedInitialProtocol) }
     var serverName by remember(editKey) { mutableStateOf(init.serverName) }
     var subname by remember(editKey) { mutableStateOf(init.subname) }
     var host by remember(editKey) { mutableStateOf(init.host) }
-    var selectedFlag by remember(editKey) { mutableStateOf(init.selectedFlag) }
 
     // Ports & Auth
     var tcpPortText by remember(editKey) { mutableStateOf(init.tcpPortText) }
@@ -394,16 +361,24 @@ fun ServerSetupForm(
     fun applyImportedOvpn(rawContent: String, suggestedFilename: String? = null) {
         val normalized = OpenVpnConfigNormalizer.normalizeConfigOrCert(rawContent)
         ovpnRaw = normalized
+        saveDraft(FormDraftPrefs.SRV_OVPN_RAW, normalized)
         val summary = OpenVpnConfigNormalizer.summarizeProfile(normalized)
         val firstRemote = summary.remotes.firstOrNull { it.host.isNotBlank() } ?: summary.remotes.firstOrNull()
         if (host.isBlank() && firstRemote != null && firstRemote.host.isNotBlank()) {
             host = firstRemote.host
+            saveDraft(FormDraftPrefs.SRV_HOST, host)
         }
         if (firstRemote?.port != null) {
             if (firstRemote.proto?.startsWith("udp", ignoreCase = true) == true) {
-                if (udpPortText == "53") udpPortText = firstRemote.port.toString()
+                if (udpPortText == "53") {
+                    udpPortText = firstRemote.port.toString()
+                    saveDraft(FormDraftPrefs.SRV_UDP_PORT, udpPortText)
+                }
             } else {
-                if (tcpPortText == "110") tcpPortText = firstRemote.port.toString()
+                if (tcpPortText == "110") {
+                    tcpPortText = firstRemote.port.toString()
+                    saveDraft(FormDraftPrefs.SRV_TCP_PORT, tcpPortText)
+                }
             }
         }
         if (serverName.isBlank()) {
@@ -412,6 +387,7 @@ fun ServerSetupForm(
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
             serverName = fromFile ?: summary.profileName.ifBlank { "Custom OpenVPN" }
+            saveDraft(FormDraftPrefs.SRV_NAME, serverName)
         }
     }
     val ovpnPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -437,71 +413,9 @@ fun ServerSetupForm(
 
     // UDP Hysteria
     var obfsPass by remember(editKey) { mutableStateOf(init.obfsPass) }
-    var hysteriaPortText by remember(editKey) { mutableStateOf(init.hysteriaPortText) }
-    var portHopping by remember(editKey) { mutableStateOf(init.portHopping) }
-    var hopIntervalText by remember(editKey) { mutableStateOf(init.hopIntervalText) }
-    var upMbps by remember(editKey) { mutableStateOf(init.upMbps) }
-    var downMbps by remember(editKey) { mutableStateOf(init.downMbps) }
-    var allowInsecure by remember(editKey) { mutableStateOf(init.allowInsecure) }
-    var fastOpen by remember(editKey) { mutableStateOf(init.fastOpen) }
     var udpConfigJson by remember(editKey) { mutableStateOf(init.udpConfigJson) }
-    var udpJsonError by remember(editKey) { mutableStateOf<String?>(null) }
-    var showAdvancedUdp by remember(editKey) { mutableStateOf(init.showAdvancedUdp) }
-    var showMoreOptions by remember(editKey) { mutableStateOf(false) }
-
-    fun applyImportedUdpJson(rawJson: String) {
-        udpConfigJson = rawJson
-        val trimmed = rawJson.trim()
-        if (trimmed.isBlank()) {
-            udpJsonError = null
-            return
-        }
-        runCatching {
-            val jo = JSONObject(trimmed)
-            val srvField = jo.optString("server").trim()
-            if (srvField.isNotBlank()) {
-                val (parsedH, parsedP) = UdpHysteriaEngine.parseEndpointParts(srvField, 443)
-                if (host.isBlank() && parsedH.isNotBlank()) host = srvField
-                if (parsedP.contains("-")) {
-                    portHopping = parsedP
-                } else if (parsedP.toIntOrNull() != null) {
-                    hysteriaPortText = parsedP
-                }
-            }
-            val auth = jo.optString("auth").ifBlank { jo.optString("auth_str") }.trim()
-            if (auth.isNotBlank()) {
-                if (auth.contains(':')) {
-                    if (username.isBlank()) username = auth.substringBefore(':').trim()
-                    if (password.isBlank()) password = auth.substringAfter(':').trim()
-                } else if (password.isBlank()) {
-                    password = auth
-                }
-            }
-            val obfsAny: Any? = jo.opt("obfs")
-            val obfsStr = if (obfsAny is String) {
-                obfsAny.trim()
-            } else if (obfsAny is JSONObject) {
-                obfsAny.optJSONObject("salamander")?.optString("password")?.trim().orEmpty()
-            } else {
-                ""
-            }
-            if (obfsPass.isBlank() && obfsStr.isNotBlank()) obfsPass = obfsStr
-            if (jo.has("up_mbps")) upMbps = jo.optInt("up_mbps", 50).toString()
-            if (jo.has("down_mbps")) downMbps = jo.optInt("down_mbps", 100).toString()
-            jo.optJSONObject("bandwidth")?.let { bw ->
-                bw.optString("up").filter { it.isDigit() }.takeIf { it.isNotBlank() }?.let { upMbps = it }
-                bw.optString("down").filter { it.isDigit() }.takeIf { it.isNotBlank() }?.let { downMbps = it }
-            }
-            if (jo.has("insecure")) allowInsecure = jo.optBoolean("insecure", true)
-            jo.optJSONObject("tls")?.let { tls ->
-                if (tls.has("insecure")) allowInsecure = tls.optBoolean("insecure", true)
-            }
-            if (jo.has("fast_open")) fastOpen = jo.optBoolean("fast_open", false)
-            if (jo.has("fastOpen")) fastOpen = jo.optBoolean("fastOpen", false)
-            udpJsonError = null
-        }.onFailure { err ->
-            udpJsonError = "Invalid JSON: ${err.message ?: "check format"}"
-        }
+    var udpValidation by remember(editKey) {
+        mutableStateOf<UdpConfigValidator.UdpConfigValidationResult?>(null)
     }
 
     // V2Ray / Xray
@@ -534,10 +448,13 @@ fun ServerSetupForm(
                         .clip(RoundedCornerShape(10.dp))
                         .clickable {
                             selectedProtocol = proto
+                            saveDraft(FormDraftPrefs.SRV_PROTOCOL, proto.name)
                             if (proto == ProtocolType.HYSTERIA2 && (subname.isBlank() || subname == "WS Server")) {
                                 subname = "UDP TEST"
+                                saveDraft(FormDraftPrefs.SRV_SUBNAME, subname)
                             } else if (proto != ProtocolType.HYSTERIA2 && subname == "UDP TEST") {
                                 subname = "WS Server"
+                                saveDraft(FormDraftPrefs.SRV_SUBNAME, subname)
                             }
                         }
                         .testTag("server_proto_pill_${proto.name.lowercase()}"),
@@ -555,7 +472,10 @@ fun ServerSetupForm(
 
         OutlinedTextField(
             value = serverName,
-            onValueChange = { serverName = it },
+            onValueChange = {
+                serverName = it
+                saveDraft(FormDraftPrefs.SRV_NAME, it)
+            },
             label = { Text("Server Name") },
             colors = darkOutlinedTextFieldColors(),
             singleLine = true,
@@ -566,7 +486,10 @@ fun ServerSetupForm(
 
         OutlinedTextField(
             value = subname,
-            onValueChange = { subname = it },
+            onValueChange = {
+                subname = it
+                saveDraft(FormDraftPrefs.SRV_SUBNAME, it)
+            },
             label = { Text("Subname") },
             placeholder = {
                 Text(
@@ -582,7 +505,10 @@ fun ServerSetupForm(
 
         OutlinedTextField(
             value = host,
-            onValueChange = { host = it },
+            onValueChange = {
+                host = it
+                saveDraft(FormDraftPrefs.SRV_HOST, it)
+            },
             label = { Text("Server IP/Host") },
             placeholder = {
                 Text(
@@ -604,7 +530,10 @@ fun ServerSetupForm(
             ProtocolType.HYSTERIA2 -> {
                 OutlinedTextField(
                     value = obfsPass,
-                    onValueChange = { obfsPass = it },
+                    onValueChange = {
+                        obfsPass = it
+                        saveDraft(FormDraftPrefs.SRV_OBFS, it)
+                    },
                     label = { Text("Obfs") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -616,7 +545,10 @@ fun ServerSetupForm(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = username,
-                        onValueChange = { username = it },
+                        onValueChange = {
+                            username = it
+                            saveDraft(FormDraftPrefs.SRV_USERNAME, it)
+                        },
                         label = { Text("Username") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -626,7 +558,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = password,
-                        onValueChange = { password = it },
+                        onValueChange = {
+                            password = it
+                            saveDraft(FormDraftPrefs.SRV_PASSWORD, it)
+                        },
                         label = { Text("Password") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -636,146 +571,60 @@ fun ServerSetupForm(
                     )
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF101913),
-                    border = BorderStroke(1.dp, DarkDialogBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { showAdvancedUdp = !showAdvancedUdp },
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "Advanced UDP Options (Port, Hop, Raw JSON)",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = DarkInkSecondary,
-                        )
-                        Icon(
-                            imageVector = if (showAdvancedUdp) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "Toggle Advanced UDP Options",
-                            tint = EmeraldBright,
-                        )
-                    }
-                }
-
-                AnimatedVisibility(visible = showAdvancedUdp) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(
-                                value = hysteriaPortText,
-                                onValueChange = { hysteriaPortText = it },
-                                label = { Text("UDP Port") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                colors = darkOutlinedTextFieldColors(),
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedTextField(
-                                value = portHopping,
-                                onValueChange = { portHopping = it },
-                                label = { Text("Port Hopping") },
-                                colors = darkOutlinedTextFieldColors(),
-                                singleLine = true,
-                                modifier = Modifier.weight(1.4f),
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(
-                                value = upMbps,
-                                onValueChange = { upMbps = it },
-                                label = { Text("Up Mbps") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                colors = darkOutlinedTextFieldColors(),
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedTextField(
-                                value = downMbps,
-                                onValueChange = { downMbps = it },
-                                label = { Text("Down Mbps") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                colors = darkOutlinedTextFieldColors(),
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedTextField(
-                                value = hopIntervalText,
-                                onValueChange = { hopIntervalText = it },
-                                label = { Text("Hop (s)") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                colors = darkOutlinedTextFieldColors(),
-                                singleLine = true,
-                                modifier = Modifier.weight(0.9f),
-                            )
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .minimumInteractiveComponentSize(),
-                        ) {
-                            Text("Allow Insecure TLS", color = DarkInkPrimary, fontSize = 14.sp)
-                            Switch(checked = allowInsecure, onCheckedChange = { allowInsecure = it })
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .minimumInteractiveComponentSize(),
-                        ) {
-                            Text("Fast Open", color = DarkInkPrimary, fontSize = 14.sp)
-                            Switch(checked = fastOpen, onCheckedChange = { fastOpen = it })
-                        }
-                        OutlinedTextField(
-                            value = udpConfigJson,
-                            onValueChange = { applyImportedUdpJson(it) },
-                            label = { Text("UDP Config JSON (Optional)") },
-                            placeholder = { Text("Paste raw Hysteria JSON or leave blank to auto-build") },
-                            colors = darkOutlinedTextFieldColors(),
-                            trailingIcon = {
-                                IconButton(onClick = {
-                                    val pasted = clipboard.getText()?.text.orEmpty()
-                                    if (pasted.isNotBlank()) applyImportedUdpJson(pasted)
-                                }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentPaste,
-                                        contentDescription = "Paste UDP Config JSON",
-                                    )
+                UdpConfigJsonEditor(
+                    udpConfigJson = udpConfigJson,
+                    validation = udpValidation,
+                    onJsonChange = {
+                        udpConfigJson = it
+                        saveDraft(FormDraftPrefs.SRV_UDP_CONFIG_JSON, it)
+                        udpValidation = null
+                    },
+                    onValidate = {
+                        val res = UdpConfigValidator.validateJson(udpConfigJson)
+                        udpValidation = res
+                        if (res.isValid) {
+                            if (host.isBlank() && res.serverHost.isNotBlank() &&
+                                !res.serverHost.equals("serverip", ignoreCase = true)
+                            ) {
+                                host = if (res.serverPortOrRange.isNotBlank() &&
+                                    !res.serverPortOrRange.equals("port", ignoreCase = true)
+                                ) {
+                                    "${res.serverHost}:${res.serverPortOrRange}"
+                                } else {
+                                    res.serverHost
                                 }
-                            },
-                            minLines = 2,
-                            maxLines = 4,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("udp_hysteria_json_input"),
-                        )
-                        if (udpJsonError != null) {
-                            Text(
-                                text = udpJsonError!!,
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                                saveDraft(FormDraftPrefs.SRV_HOST, host)
+                            }
+                            if (obfsPass.isBlank() && res.obfs.isNotBlank()) {
+                                obfsPass = res.obfs
+                                saveDraft(FormDraftPrefs.SRV_OBFS, obfsPass)
+                            }
+                            if (username.isBlank() && password.isBlank() &&
+                                res.auth.isNotBlank() &&
+                                !res.auth.equals("username:password", ignoreCase = true)
+                            ) {
+                                if (res.auth.contains(':')) {
+                                    username = res.auth.substringBefore(':')
+                                    password = res.auth.substringAfter(':')
+                                } else {
+                                    password = res.auth
+                                }
+                                saveDraft(FormDraftPrefs.SRV_USERNAME, username)
+                                saveDraft(FormDraftPrefs.SRV_PASSWORD, password)
+                            }
                         }
-                    }
-                }
+                    },
+                )
             }
 
             ProtocolType.OPENVPN -> {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = username,
-                        onValueChange = { username = it },
+                        onValueChange = {
+                            username = it
+                            saveDraft(FormDraftPrefs.SRV_USERNAME, it)
+                        },
                         label = { Text("Username") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -783,7 +632,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = password,
-                        onValueChange = { password = it },
+                        onValueChange = {
+                            password = it
+                            saveDraft(FormDraftPrefs.SRV_PASSWORD, it)
+                        },
                         label = { Text("Password") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -793,7 +645,10 @@ fun ServerSetupForm(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = tcpPortText,
-                        onValueChange = { tcpPortText = it },
+                        onValueChange = {
+                            tcpPortText = it
+                            saveDraft(FormDraftPrefs.SRV_TCP_PORT, it)
+                        },
                         label = { Text("TCP Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -802,7 +657,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = udpPortText,
-                        onValueChange = { udpPortText = it },
+                        onValueChange = {
+                            udpPortText = it
+                            saveDraft(FormDraftPrefs.SRV_UDP_PORT, it)
+                        },
                         label = { Text("UDP Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -811,7 +669,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = sslPortText,
-                        onValueChange = { sslPortText = it },
+                        onValueChange = {
+                            sslPortText = it
+                            saveDraft(FormDraftPrefs.SRV_SSL_PORT, it)
+                        },
                         label = { Text("SSL Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -821,7 +682,10 @@ fun ServerSetupForm(
                 }
                 OutlinedTextField(
                     value = ovpnRaw,
-                    onValueChange = { ovpnRaw = it },
+                    onValueChange = {
+                        ovpnRaw = it
+                        saveDraft(FormDraftPrefs.SRV_OVPN_RAW, it)
+                    },
                     label = { Text("OpenVPN Certificate / .ovpn Profile") },
                     placeholder = { Text("Import .ovpn file, <ca>...</ca>, or PEM certificate") },
                     colors = darkOutlinedTextFieldColors(),
@@ -909,7 +773,10 @@ fun ServerSetupForm(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = username,
-                        onValueChange = { username = it },
+                        onValueChange = {
+                            username = it
+                            saveDraft(FormDraftPrefs.SRV_USERNAME, it)
+                        },
                         label = { Text("Username") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -917,7 +784,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = password,
-                        onValueChange = { password = it },
+                        onValueChange = {
+                            password = it
+                            saveDraft(FormDraftPrefs.SRV_PASSWORD, it)
+                        },
                         label = { Text("Password") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -927,7 +797,10 @@ fun ServerSetupForm(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = sshPortText,
-                        onValueChange = { sshPortText = it },
+                        onValueChange = {
+                            sshPortText = it
+                            saveDraft(FormDraftPrefs.SRV_SSH_PORT, it)
+                        },
                         label = { Text("SSH Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -936,7 +809,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = sslPortText,
-                        onValueChange = { sslPortText = it },
+                        onValueChange = {
+                            sslPortText = it
+                            saveDraft(FormDraftPrefs.SRV_SSL_PORT, it)
+                        },
                         label = { Text("SSL Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -950,7 +826,10 @@ fun ServerSetupForm(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = username,
-                        onValueChange = { username = it },
+                        onValueChange = {
+                            username = it
+                            saveDraft(FormDraftPrefs.SRV_USERNAME, it)
+                        },
                         label = { Text("Username") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -958,7 +837,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = password,
-                        onValueChange = { password = it },
+                        onValueChange = {
+                            password = it
+                            saveDraft(FormDraftPrefs.SRV_PASSWORD, it)
+                        },
                         label = { Text("Password") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -967,7 +849,10 @@ fun ServerSetupForm(
                 }
                 OutlinedTextField(
                     value = nameserverDomain,
-                    onValueChange = { nameserverDomain = it },
+                    onValueChange = {
+                        nameserverDomain = it
+                        saveDraft(FormDraftPrefs.SRV_DNSTT_NS_HOST, it)
+                    },
                     label = { Text("Slow DNS NS Host") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -975,7 +860,10 @@ fun ServerSetupForm(
                 )
                 OutlinedTextField(
                     value = dnsttPubKey,
-                    onValueChange = { dnsttPubKey = it },
+                    onValueChange = {
+                        dnsttPubKey = it
+                        saveDraft(FormDraftPrefs.SRV_DNSTT_KEY, it)
+                    },
                     label = { Text("Slow DNS KEY") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -984,7 +872,10 @@ fun ServerSetupForm(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = sshPortText,
-                        onValueChange = { sshPortText = it },
+                        onValueChange = {
+                            sshPortText = it
+                            saveDraft(FormDraftPrefs.SRV_SSH_PORT, it)
+                        },
                         label = { Text("SSH Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -993,7 +884,10 @@ fun ServerSetupForm(
                     )
                     OutlinedTextField(
                         value = dnsResolver,
-                        onValueChange = { dnsResolver = it },
+                        onValueChange = {
+                            dnsResolver = it
+                            saveDraft(FormDraftPrefs.SRV_UDP_DNS, it)
+                        },
                         label = { Text("UDP DNS") },
                         colors = darkOutlinedTextFieldColors(),
                         singleLine = true,
@@ -1002,7 +896,10 @@ fun ServerSetupForm(
                 }
                 OutlinedTextField(
                     value = dohUrl,
-                    onValueChange = { dohUrl = it },
+                    onValueChange = {
+                        dohUrl = it
+                        saveDraft(FormDraftPrefs.SRV_DOH_URL, it)
+                    },
                     label = { Text("DoH URL") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -1077,57 +974,6 @@ fun ServerSetupForm(
             }
         }
 
-        // Optional compact Country Flag & Server Type Preset picker
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = Color(0xFF101913),
-            border = BorderStroke(1.dp, DarkDialogBorder),
-            modifier = Modifier
-                .fillMaxWidth()
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(12.dp))
-                .clickable { showMoreOptions = !showMoreOptions },
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "Region Flag & Quick Presets (${selectedFlag?.first ?: "🌐 UN"})",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = DarkInkSecondary,
-                )
-                Icon(
-                    imageVector = if (showMoreOptions) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = "Toggle Region Flag & Quick Presets",
-                    tint = EmeraldBright,
-                )
-            }
-        }
-
-        AnimatedVisibility(visible = showMoreOptions) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                AtNetDropdownField(
-                    label = "Flag",
-                    selectedLabel = selectedFlag?.first ?: "🌐 UN",
-                    options = FLAG_OPTIONS.map { it.first to it },
-                    onSelect = { selectedFlag = it },
-                    modifier = Modifier.weight(1f),
-                )
-                AtNetDropdownField(
-                    label = "Subname Preset",
-                    selectedLabel = subname,
-                    options = SERVER_TYPES.map { it to it },
-                    onSelect = { subname = it },
-                    modifier = Modifier.weight(1.4f),
-                )
-            }
-        }
-
         Spacer(Modifier.size(4.dp))
 
         Button(
@@ -1163,27 +1009,28 @@ fun ServerSetupForm(
                         ovpnEndpoint.port
                     else -> tcpPortText.toIntOrNull() ?: selectedProtocol.defaultPort
                 }
+                val defaultHy2Port = init.hysteriaPortText.toIntOrNull() ?: 443
                 val detailedCandidates = ServerProfile(
                     id = "tmp",
                     name = "",
                     countryCode = "UN",
                     protocol = selectedProtocol,
                     host = parsedHost,
-                    port = hysteriaPortText.toIntOrNull() ?: 443,
+                    port = defaultHy2Port,
                 ).parseHostCandidatesDetailed()
                 val firstCand = detailedCandidates.firstOrNull()
                 val effectiveHopRange = when {
                     firstCand?.portRange?.isNotBlank() == true -> firstCand.portRange
                     selectedProtocol == ProtocolType.HYSTERIA2 ->
-                        portHopping.trim().replace('\u2013', '-').replace('\u2014', '-')
+                        init.portHopping.trim().replace('\u2013', '-').replace('\u2014', '-')
                     else -> ""
                 }
                 val udp = when (selectedProtocol) {
-                    ProtocolType.HYSTERIA2 -> firstCand?.port ?: (hysteriaPortText.toIntOrNull() ?: 443)
+                    ProtocolType.HYSTERIA2 -> firstCand?.port ?: defaultHy2Port
                     else -> udpPortText.toIntOrNull() ?: 53
                 }
                 val ssl = when (selectedProtocol) {
-                    ProtocolType.HYSTERIA2 -> firstCand?.port ?: (hysteriaPortText.toIntOrNull() ?: 443)
+                    ProtocolType.HYSTERIA2 -> firstCand?.port ?: defaultHy2Port
                     else -> sslPortText.toIntOrNull() ?: 443
                 }
                 val primaryPort = when (selectedProtocol) {
@@ -1193,17 +1040,39 @@ fun ServerSetupForm(
                     else -> firstCand?.port ?: tcp
                 }
 
+                val rawUdpJson = if (selectedProtocol == ProtocolType.HYSTERIA2) udpConfigJson.trim() else ""
+                val udpCheck = if (rawUdpJson.isNotBlank()) UdpConfigValidator.validateJson(rawUdpJson) else null
+                if (udpCheck != null && !udpCheck.isValid) {
+                    udpValidation = udpCheck
+                    return@Button
+                }
+                val finalUpMbps = udpCheck?.upMbps ?: (init.upMbps.toIntOrNull() ?: 50)
+                val finalDownMbps = udpCheck?.downMbps ?: (init.downMbps.toIntOrNull() ?: 100)
+                val finalAllowInsecure = udpCheck?.insecure ?: init.allowInsecure
+                val effectiveHost = if (parsedHost.isBlank() && udpCheck != null && udpCheck.serverHost.isNotBlank()) {
+                    if (udpCheck.serverPortOrRange.isNotBlank()) {
+                        "${udpCheck.serverHost}:${udpCheck.serverPortOrRange}"
+                    } else {
+                        udpCheck.serverHost
+                    }
+                } else {
+                    parsedHost
+                }
+
+                if (editingServer == null) {
+                    draftPrefs.clearServerDraft()
+                }
                 onSave(
                     ServerProfile(
                         id = editingServer?.id ?: "custom_${UUID.randomUUID()}",
                         name = serverName.trim().ifBlank { "Custom ${selectedProtocol.badgeLabel} Server" },
-                        countryCode = selectedFlag?.second ?: "UN",
+                        countryCode = init.countryCode,
                         isCustom = true,
                         protocol = selectedProtocol,
                         serverType = subname.trim().ifBlank {
                             if (selectedProtocol == ProtocolType.HYSTERIA2) "UDP TEST" else "WS Server"
                         },
-                        host = parsedHost,
+                        host = effectiveHost,
                         port = primaryPort,
                         tcpPort = tcp,
                         udpPort = udp,
@@ -1216,13 +1085,13 @@ fun ServerSetupForm(
                         nameserverDomain = nameserverDomain.trim(),
                         publicKey = dnsttPubKey.trim(),
                         portHoppingRange = effectiveHopRange,
-                        hopIntervalSeconds = (hopIntervalText.toIntOrNull() ?: 30).coerceIn(5, 3600),
+                        hopIntervalSeconds = (init.hopIntervalText.toIntOrNull() ?: 30).coerceIn(5, 3600),
                         obfsPassword = obfsPass.trim(),
-                        upMbps = upMbps.toIntOrNull() ?: 50,
-                        downMbps = downMbps.toIntOrNull() ?: 100,
-                        allowInsecure = allowInsecure,
-                        fastOpen = fastOpen,
-                        udpConfigJson = if (selectedProtocol == ProtocolType.HYSTERIA2) udpConfigJson.trim() else "",
+                        upMbps = finalUpMbps,
+                        downMbps = finalDownMbps,
+                        allowInsecure = finalAllowInsecure,
+                        fastOpen = init.fastOpen,
+                        udpConfigJson = rawUdpJson,
                         v2rayRawUri = v2rayUri.trim(),
                         v2rayFullJson = finalJson,
                     ),
@@ -1243,6 +1112,93 @@ fun ServerSetupForm(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
             )
+        }
+    }
+}
+
+@Composable
+private fun UdpConfigJsonEditor(
+    udpConfigJson: String,
+    validation: UdpConfigValidator.UdpConfigValidationResult?,
+    onJsonChange: (String) -> Unit,
+    onValidate: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = udpConfigJson,
+            onValueChange = onJsonChange,
+            label = { Text("UDP Config JSON (optional)") },
+            placeholder = {
+                Text(
+                    "{\"server\":\"ip:port\",\"obfs\":\"\",\"auth_str\":\"user:pass\",\"up_mbps\":1,\"down_mbps\":2,\"retry\":3,\"retry_interval\":1,\"socks5\":{\"listen\":\"127.0.0.1:1080\"},\"http\":{\"listen\":\"127.0.0.1:8989\"},\"insecure\":true,\"ca\":\"\",\"recv_window_conn\":196608,\"recv_window\":491520}",
+                    fontSize = 11.sp,
+                )
+            },
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+            colors = darkOutlinedTextFieldColors(),
+            minLines = 3,
+            maxLines = 8,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("udp_config_json_input"),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                onClick = onValidate,
+                enabled = udpConfigJson.isNotBlank(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, EmeraldBright.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("udp_validate_json_button"),
+            ) {
+                Text("Validate UDP JSON", color = EmeraldBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            if (udpConfigJson.isNotBlank()) {
+                TextButton(
+                    onClick = { onJsonChange("") },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) {
+                    Text("Clear", color = DarkInkSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+        if (validation != null) {
+            val borderColor = when {
+                !validation.isValid -> Color(0xFFEF5350)
+                validation.warnings.isNotEmpty() -> Color(0xFFFFB74D)
+                else -> EmeraldBright
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = borderColor.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, borderColor.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("udp_json_validation_status"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (validation.isValid) validation.summary else "Validation failed",
+                        color = borderColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    validation.errors.forEach { err ->
+                        Text(text = "• $err", color = Color(0xFFFF8A80), fontSize = 11.sp)
+                    }
+                    validation.warnings.forEach { warn ->
+                        Text(text = "• $warn", color = Color(0xFFFFD180), fontSize = 11.sp)
+                    }
+                }
+            }
         }
     }
 }
@@ -1322,7 +1278,7 @@ fun CustomServerEditorDialog(
     }
 }
 
-private data class InitialTweakFields(
+internal data class InitialTweakFields(
     val tweakName: String,
     val tweakInfo: String,
     val tunnelType: TunnelType,
@@ -1337,7 +1293,6 @@ private data class InitialTweakFields(
     val udpUpMbpsText: String,
     val udpDownMbpsText: String,
     val udpRecvWindowText: String,
-    val showAdvancedUdpSni: Boolean,
     val v2rayUseUri: Boolean,
     val v2rayUri: String,
     val v2rayProtocol: V2rayProtocolOption,
@@ -1387,7 +1342,6 @@ private fun buildInitialTweakFields(twk: TweakProfile?): InitialTweakFields {
         udpUpMbpsText = (twk?.udpUpMbps ?: 2).toString(),
         udpDownMbpsText = (twk?.udpDownMbps ?: 4).toString(),
         udpRecvWindowText = (twk?.udpRecvWindowConn ?: 196608L).toString(),
-        showAdvancedUdpSni = twk?.sniHost?.isNotBlank() == true,
         v2rayUseUri = twk?.v2rayUseUri ?: false,
         v2rayUri = twk?.v2rayUri.orEmpty(),
         v2rayProtocol = V2rayProtocolOption.fromString(twk?.v2rayProtocol),
@@ -1410,13 +1364,33 @@ fun TweakSetupForm(
     onSave: (TweakProfile) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val editKey = editingTweak?.id
+    val draftPrefs = remember(context) { FormDraftPrefs(context) }
+    val savedDraft = remember(editKey) {
+        if (editingTweak == null) draftPrefs.loadTweakDraft() else emptyMap()
+    }
+    fun saveDraft(key: String, value: String) {
+        if (editingTweak == null) {
+            draftPrefs.saveTweakDraftField(key, value)
+        }
+    }
 
     val initialCategory = remember(editKey, initialProtocol) {
-        TweakProtocolCategory.fromTweak(editingTweak, initialProtocol)
+        if (editingTweak == null) {
+            val draftProto = resolveTweakDraftProtocolName(savedDraft)
+            TweakProtocolCategory.entries.firstOrNull {
+                it.name.equals(draftProto, ignoreCase = true) || it.displayName.equals(draftProto, ignoreCase = true)
+            } ?: TweakProtocolCategory.fromTweak(null, initialProtocol)
+        } else {
+            TweakProtocolCategory.fromTweak(editingTweak, initialProtocol)
+        }
     }
-    val init = remember(editKey) { buildInitialTweakFields(editingTweak) }
+    val init = remember(editKey) {
+        val base = buildInitialTweakFields(editingTweak)
+        if (editingTweak == null) applyTweakDraftToInitialFields(base, savedDraft) else base
+    }
 
     var protocolCategory by remember(editKey, initialCategory) { mutableStateOf(initialCategory) }
     var tweakName by remember(editKey) { mutableStateOf(init.tweakName) }
@@ -1437,7 +1411,6 @@ fun TweakSetupForm(
     var udpUpMbpsText by remember(editKey) { mutableStateOf(init.udpUpMbpsText) }
     var udpDownMbpsText by remember(editKey) { mutableStateOf(init.udpDownMbpsText) }
     var udpRecvWindowText by remember(editKey) { mutableStateOf(init.udpRecvWindowText) }
-    var showAdvancedUdpSni by remember(editKey) { mutableStateOf(init.showAdvancedUdpSni) }
 
     // V2ray Tweak
     var v2rayUseUri by remember(editKey) { mutableStateOf(init.v2rayUseUri) }
@@ -1474,9 +1447,11 @@ fun TweakSetupForm(
             options = TweakProtocolCategory.entries.map { it.displayName to it },
             onSelect = { selected ->
                 protocolCategory = selected
+                saveDraft(FormDraftPrefs.TWK_PROTOCOL, selected.name)
                 if (selected == TweakProtocolCategory.OPENVPN || selected == TweakProtocolCategory.SSH) {
                     if (tunnelType !in sshOrOvpnModes) {
                         tunnelType = TunnelType.HTTP_WS_PROXY
+                        saveDraft(FormDraftPrefs.TWK_TUNNEL_MODE, tunnelType.name)
                     }
                 }
             },
@@ -1487,7 +1462,10 @@ fun TweakSetupForm(
 
         OutlinedTextField(
             value = tweakName,
-            onValueChange = { tweakName = it },
+            onValueChange = {
+                tweakName = it
+                saveDraft(FormDraftPrefs.TWK_NAME, it)
+            },
             label = { Text("Network Name") },
             colors = darkOutlinedTextFieldColors(),
             singleLine = true,
@@ -1501,7 +1479,10 @@ fun TweakSetupForm(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = udpUpMbpsText,
-                        onValueChange = { udpUpMbpsText = it },
+                        onValueChange = {
+                            udpUpMbpsText = it
+                            saveDraft(FormDraftPrefs.TWK_UDP_UP_MBPS, it)
+                        },
                         label = { Text("Upload Mbps") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -1512,7 +1493,10 @@ fun TweakSetupForm(
                     )
                     OutlinedTextField(
                         value = udpDownMbpsText,
-                        onValueChange = { udpDownMbpsText = it },
+                        onValueChange = {
+                            udpDownMbpsText = it
+                            saveDraft(FormDraftPrefs.TWK_UDP_DOWN_MBPS, it)
+                        },
                         label = { Text("Download Mbps") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         colors = darkOutlinedTextFieldColors(),
@@ -1525,7 +1509,10 @@ fun TweakSetupForm(
 
                 OutlinedTextField(
                     value = udpRecvWindowText,
-                    onValueChange = { udpRecvWindowText = it },
+                    onValueChange = {
+                        udpRecvWindowText = it
+                        saveDraft(FormDraftPrefs.TWK_UDP_RECV_WINDOW, it)
+                    },
                     label = { Text("Recv Window Connection") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     colors = darkOutlinedTextFieldColors(),
@@ -1537,7 +1524,10 @@ fun TweakSetupForm(
 
                 OutlinedTextField(
                     value = tweakInfo,
-                    onValueChange = { tweakInfo = it },
+                    onValueChange = {
+                        tweakInfo = it
+                        saveDraft(FormDraftPrefs.TWK_INFO, it)
+                    },
                     label = { Text("Network Info") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -1545,48 +1535,6 @@ fun TweakSetupForm(
                         .fillMaxWidth()
                         .testTag("create_tweak_info_input"),
                 )
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF101913),
-                    border = BorderStroke(1.dp, DarkDialogBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { showAdvancedUdpSni = !showAdvancedUdpSni },
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "Optional SNI Override",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = DarkInkSecondary,
-                        )
-                        Icon(
-                            imageVector = if (showAdvancedUdpSni) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "Toggle Optional SNI Override",
-                            tint = EmeraldBright,
-                        )
-                    }
-                }
-
-                AnimatedVisibility(visible = showAdvancedUdpSni) {
-                    OutlinedTextField(
-                        value = sniHost,
-                        onValueChange = { sniHost = it },
-                        label = { Text("SNI Override (Optional)") },
-                        colors = darkOutlinedTextFieldColors(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
             }
 
             TweakProtocolCategory.OPENVPN,
@@ -1599,25 +1547,37 @@ fun TweakSetupForm(
                         options = sshOrOvpnModes.map { it.displayName to it },
                         onSelect = { selected ->
                             tunnelType = selected
+                            saveDraft(FormDraftPrefs.TWK_TUNNEL_MODE, selected.name)
                             when (selected) {
                                 TunnelType.HTTP_WS_PROXY -> {
                                     proxyPort = "80"
+                                    saveDraft(FormDraftPrefs.TWK_PROXY_PORT, proxyPort)
                                     if (payload == DEFAULT_SSL_WS_PAYLOAD || payload.isBlank()) {
                                         payload = DEFAULT_HTTP_WS_PAYLOAD
+                                        saveDraft(FormDraftPrefs.TWK_PAYLOAD, payload)
                                     }
                                 }
                                 TunnelType.SSL_PAYLOAD -> {
                                     if (payload == DEFAULT_HTTP_WS_PAYLOAD || payload.isBlank()) {
                                         payload = DEFAULT_SSL_WS_PAYLOAD
+                                        saveDraft(FormDraftPrefs.TWK_PAYLOAD, payload)
                                     }
-                                    if (sniHost.isBlank()) sniHost = "[host]"
+                                    if (sniHost.isBlank()) {
+                                        sniHost = "[host]"
+                                        saveDraft(FormDraftPrefs.TWK_SNI_HOST, sniHost)
+                                    }
                                 }
                                 TunnelType.SSL_PAYLOAD_WS -> {
                                     proxyPort = "443"
+                                    saveDraft(FormDraftPrefs.TWK_PROXY_PORT, proxyPort)
                                     if (payload == DEFAULT_HTTP_WS_PAYLOAD || payload.isBlank()) {
                                         payload = DEFAULT_SSL_WS_PAYLOAD
+                                        saveDraft(FormDraftPrefs.TWK_PAYLOAD, payload)
                                     }
-                                    if (sniHost.isBlank()) sniHost = "[host]"
+                                    if (sniHost.isBlank()) {
+                                        sniHost = "[host]"
+                                        saveDraft(FormDraftPrefs.TWK_SNI_HOST, sniHost)
+                                    }
                                 }
                                 else -> Unit
                             }
@@ -1630,7 +1590,10 @@ fun TweakSetupForm(
                         options = ServerNeedType.entries
                             .filter { it != ServerNeedType.WS_SERVER }
                             .map { it.displayName to it },
-                        onSelect = { serverNeed = it },
+                        onSelect = {
+                            serverNeed = it
+                            saveDraft(FormDraftPrefs.TWK_SERVER_NEED, it.name)
+                        },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1639,19 +1602,34 @@ fun TweakSetupForm(
                     TunnelType.HTTP_WS_PROXY -> {
                         ProxyPortRow(
                             proxyPort = proxyPort,
-                            onProxyPortChange = { proxyPort = it },
+                            onProxyPortChange = {
+                                proxyPort = it
+                                saveDraft(FormDraftPrefs.TWK_PROXY_PORT, it)
+                            },
                             useDefaultProxy = useDefaultProxy,
-                            onToggleDefaultProxy = { useDefaultProxy = it },
+                            onToggleDefaultProxy = {
+                                useDefaultProxy = it
+                                saveDraft(FormDraftPrefs.TWK_USE_DEFAULT_PROXY, it.toString())
+                            },
                             customProxy = customProxy,
-                            onCustomProxyChange = { customProxy = it },
+                            onCustomProxyChange = {
+                                customProxy = it
+                                saveDraft(FormDraftPrefs.TWK_CUSTOM_PROXY, it)
+                            },
                         )
                         PayloadBoxWithTokens(
                             payload = payload,
-                            onPayloadChange = { payload = it },
+                            onPayloadChange = {
+                                payload = it
+                                saveDraft(FormDraftPrefs.TWK_PAYLOAD, it)
+                            },
                         )
                         AutoReplaceHeaderRow(
                             enabled = autoReplaceHeader,
-                            onToggle = { autoReplaceHeader = it },
+                            onToggle = {
+                                autoReplaceHeader = it
+                                saveDraft(FormDraftPrefs.TWK_AUTO_REPLACE_HEADER, it.toString())
+                            },
                         )
                     }
 
@@ -1660,14 +1638,20 @@ fun TweakSetupForm(
                             label = "TLS Version",
                             selectedLabel = tlsVersion.displayName,
                             options = TlsVersionOption.entries.map { it.displayName to it },
-                            onSelect = { tlsVersion = it },
+                            onSelect = {
+                                tlsVersion = it
+                                saveDraft(FormDraftPrefs.TWK_TLS_VERSION, it.displayName)
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("tls_version_spinner"),
                         )
                         OutlinedTextField(
                             value = sniHost,
-                            onValueChange = { sniHost = it },
+                            onValueChange = {
+                                sniHost = it
+                                saveDraft(FormDraftPrefs.TWK_SNI_HOST, it)
+                            },
                             label = { Text("SNI") },
                             colors = darkOutlinedTextFieldColors(),
                             singleLine = true,
@@ -1680,22 +1664,34 @@ fun TweakSetupForm(
                             label = "TLS Version",
                             selectedLabel = tlsVersion.displayName,
                             options = TlsVersionOption.entries.map { it.displayName to it },
-                            onSelect = { tlsVersion = it },
+                            onSelect = {
+                                tlsVersion = it
+                                saveDraft(FormDraftPrefs.TWK_TLS_VERSION, it.displayName)
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("tls_version_spinner"),
                         )
                         PayloadBoxWithTokens(
                             payload = payload,
-                            onPayloadChange = { payload = it },
+                            onPayloadChange = {
+                                payload = it
+                                saveDraft(FormDraftPrefs.TWK_PAYLOAD, it)
+                            },
                         )
                         AutoReplaceHeaderRow(
                             enabled = autoReplaceHeader,
-                            onToggle = { autoReplaceHeader = it },
+                            onToggle = {
+                                autoReplaceHeader = it
+                                saveDraft(FormDraftPrefs.TWK_AUTO_REPLACE_HEADER, it.toString())
+                            },
                         )
                         OutlinedTextField(
                             value = sniHost,
-                            onValueChange = { sniHost = it },
+                            onValueChange = {
+                                sniHost = it
+                                saveDraft(FormDraftPrefs.TWK_SNI_HOST, it)
+                            },
                             label = { Text("SNI") },
                             colors = darkOutlinedTextFieldColors(),
                             singleLine = true,
@@ -1708,30 +1704,51 @@ fun TweakSetupForm(
                             label = "TLS Version",
                             selectedLabel = tlsVersion.displayName,
                             options = TlsVersionOption.entries.map { it.displayName to it },
-                            onSelect = { tlsVersion = it },
+                            onSelect = {
+                                tlsVersion = it
+                                saveDraft(FormDraftPrefs.TWK_TLS_VERSION, it.displayName)
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("tls_version_spinner"),
                         )
                         ProxyPortRow(
                             proxyPort = proxyPort,
-                            onProxyPortChange = { proxyPort = it },
+                            onProxyPortChange = {
+                                proxyPort = it
+                                saveDraft(FormDraftPrefs.TWK_PROXY_PORT, it)
+                            },
                             useDefaultProxy = useDefaultProxy,
-                            onToggleDefaultProxy = { useDefaultProxy = it },
+                            onToggleDefaultProxy = {
+                                useDefaultProxy = it
+                                saveDraft(FormDraftPrefs.TWK_USE_DEFAULT_PROXY, it.toString())
+                            },
                             customProxy = customProxy,
-                            onCustomProxyChange = { customProxy = it },
+                            onCustomProxyChange = {
+                                customProxy = it
+                                saveDraft(FormDraftPrefs.TWK_CUSTOM_PROXY, it)
+                            },
                         )
                         PayloadBoxWithTokens(
                             payload = payload,
-                            onPayloadChange = { payload = it },
+                            onPayloadChange = {
+                                payload = it
+                                saveDraft(FormDraftPrefs.TWK_PAYLOAD, it)
+                            },
                         )
                         AutoReplaceHeaderRow(
                             enabled = autoReplaceHeader,
-                            onToggle = { autoReplaceHeader = it },
+                            onToggle = {
+                                autoReplaceHeader = it
+                                saveDraft(FormDraftPrefs.TWK_AUTO_REPLACE_HEADER, it.toString())
+                            },
                         )
                         OutlinedTextField(
                             value = sniHost,
-                            onValueChange = { sniHost = it },
+                            onValueChange = {
+                                sniHost = it
+                                saveDraft(FormDraftPrefs.TWK_SNI_HOST, it)
+                            },
                             label = { Text("SNI") },
                             colors = darkOutlinedTextFieldColors(),
                             singleLine = true,
@@ -1742,7 +1759,10 @@ fun TweakSetupForm(
 
                 OutlinedTextField(
                     value = tweakInfo,
-                    onValueChange = { tweakInfo = it },
+                    onValueChange = {
+                        tweakInfo = it
+                        saveDraft(FormDraftPrefs.TWK_INFO, it)
+                    },
                     label = { Text("Network Info") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -1755,7 +1775,10 @@ fun TweakSetupForm(
             TweakProtocolCategory.SLOW_DNS -> {
                 OutlinedTextField(
                     value = bugDns,
-                    onValueChange = { bugDns = it },
+                    onValueChange = {
+                        bugDns = it
+                        saveDraft(FormDraftPrefs.TWK_BUG_DNS, it)
+                    },
                     label = { Text("Bug DNS (UDP IP or https://... DoH)") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -1763,7 +1786,10 @@ fun TweakSetupForm(
                 )
                 OutlinedTextField(
                     value = tweakInfo,
-                    onValueChange = { tweakInfo = it },
+                    onValueChange = {
+                        tweakInfo = it
+                        saveDraft(FormDraftPrefs.TWK_INFO, it)
+                    },
                     label = { Text("Network Info") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -1784,11 +1810,17 @@ fun TweakSetupForm(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .clickable { v2rayUseUri = !v2rayUseUri },
+                            .clickable {
+                                v2rayUseUri = !v2rayUseUri
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_USE_URI, v2rayUseUri.toString())
+                            },
                     ) {
                         Checkbox(
                             checked = v2rayUseUri,
-                            onCheckedChange = { v2rayUseUri = it },
+                            onCheckedChange = {
+                                v2rayUseUri = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_USE_URI, it.toString())
+                            },
                         )
                         Text("uri", fontSize = 14.sp)
                     }
@@ -1797,7 +1829,10 @@ fun TweakSetupForm(
                 if (v2rayUseUri) {
                     OutlinedTextField(
                         value = v2rayUri,
-                        onValueChange = { v2rayUri = it },
+                        onValueChange = {
+                            v2rayUri = it
+                            saveDraft(FormDraftPrefs.TWK_V2RAY_URI, it)
+                        },
                         label = { Text("V2ray URI (vmess://, vless://, trojan://)") },
                         colors = darkOutlinedTextFieldColors(),
                         minLines = 3,
@@ -1805,21 +1840,15 @@ fun TweakSetupForm(
                         trailingIcon = {
                             IconButton(onClick = {
                                 val pasted = clipboard.getText()?.text.orEmpty()
-                                if (pasted.isNotBlank()) v2rayUri = pasted
+                                if (pasted.isNotBlank()) {
+                                    v2rayUri = pasted
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_URI, pasted)
+                                }
                             }) {
                                 Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste URI")
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    )
-                    AtNetDropdownField(
-                        label = "TLS Version",
-                        selectedLabel = tlsVersion.displayName,
-                        options = TlsVersionOption.entries.map { it.displayName to it },
-                        onSelect = { tlsVersion = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("tls_version_spinner"),
                     )
                 } else {
                     Row(
@@ -1831,21 +1860,30 @@ fun TweakSetupForm(
                             label = "V2ray Protocol",
                             selectedLabel = v2rayProtocol.displayName,
                             options = V2rayProtocolOption.entries.map { it.displayName to it },
-                            onSelect = { v2rayProtocol = it },
+                            onSelect = {
+                                v2rayProtocol = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_PROTOCOL, it.protocolKey)
+                            },
                             modifier = Modifier.weight(1f),
                         )
                         AtNetDropdownField(
                             label = "V2ray Network",
                             selectedLabel = v2rayNetwork.displayName,
                             options = V2rayNetworkType.entries.map { it.displayName to it },
-                            onSelect = { v2rayNetwork = it },
+                            onSelect = {
+                                v2rayNetwork = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_NETWORK, it.displayName)
+                            },
                             modifier = Modifier.weight(1.2f),
                         )
                     }
 
                     OutlinedTextField(
                         value = v2rayUuid,
-                        onValueChange = { v2rayUuid = it },
+                        onValueChange = {
+                            v2rayUuid = it
+                            saveDraft(FormDraftPrefs.TWK_V2RAY_UUID, it)
+                        },
                         label = {
                             Text(
                                 if (v2rayProtocol == V2rayProtocolOption.TROJAN) "Trojan Password" else "UUID",
@@ -1859,7 +1897,10 @@ fun TweakSetupForm(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = v2rayAddress,
-                            onValueChange = { v2rayAddress = it },
+                            onValueChange = {
+                                v2rayAddress = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_ADDRESS, it)
+                            },
                             label = { Text("Address") },
                             placeholder = { Text("e.g. server1~server2") },
                             colors = darkOutlinedTextFieldColors(),
@@ -1868,7 +1909,10 @@ fun TweakSetupForm(
                         )
                         OutlinedTextField(
                             value = v2rayPort,
-                            onValueChange = { v2rayPort = it },
+                            onValueChange = {
+                                v2rayPort = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_PORT, it)
+                            },
                             label = { Text("Port") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             colors = darkOutlinedTextFieldColors(),
@@ -1880,7 +1924,10 @@ fun TweakSetupForm(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = v2rayHost,
-                            onValueChange = { v2rayHost = it },
+                            onValueChange = {
+                                v2rayHost = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_HOST, it)
+                            },
                             label = { Text("Host") },
                             colors = darkOutlinedTextFieldColors(),
                             singleLine = true,
@@ -1888,7 +1935,10 @@ fun TweakSetupForm(
                         )
                         OutlinedTextField(
                             value = v2rayPath,
-                            onValueChange = { v2rayPath = it },
+                            onValueChange = {
+                                v2rayPath = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_PATH, it)
+                            },
                             label = { Text("Path / Service") },
                             colors = darkOutlinedTextFieldColors(),
                             singleLine = true,
@@ -1897,39 +1947,31 @@ fun TweakSetupForm(
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable {
+                                v2rayTlsEnabled = !v2rayTlsEnabled
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_TLS_ENABLED, v2rayTlsEnabled.toString())
+                            },
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clickable { v2rayTlsEnabled = !v2rayTlsEnabled },
-                        ) {
-                            Checkbox(
-                                checked = v2rayTlsEnabled,
-                                onCheckedChange = { v2rayTlsEnabled = it },
-                            )
-                            Text("SNI/TLS", fontSize = 13.sp)
-                        }
-                        if (v2rayTlsEnabled) {
-                            AtNetDropdownField(
-                                label = "TLS Version",
-                                selectedLabel = tlsVersion.displayName,
-                                options = TlsVersionOption.entries.map { it.displayName to it },
-                                onSelect = { tlsVersion = it },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("tls_version_spinner"),
-                            )
-                        }
+                        Checkbox(
+                            checked = v2rayTlsEnabled,
+                            onCheckedChange = {
+                                v2rayTlsEnabled = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_TLS_ENABLED, it.toString())
+                            },
+                        )
+                        Text("SNI/TLS", fontSize = 13.sp)
                     }
 
                     if (v2rayTlsEnabled) {
                         OutlinedTextField(
                             value = v2raySni,
-                            onValueChange = { v2raySni = it },
+                            onValueChange = {
+                                v2raySni = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_SNI, it)
+                            },
                             label = { Text("SNI") },
                             colors = darkOutlinedTextFieldColors(),
                             singleLine = true,
@@ -1940,7 +1982,10 @@ fun TweakSetupForm(
 
                 OutlinedTextField(
                     value = tweakInfo,
-                    onValueChange = { tweakInfo = it },
+                    onValueChange = {
+                        tweakInfo = it
+                        saveDraft(FormDraftPrefs.TWK_INFO, it)
+                    },
                     label = { Text("Network Info") },
                     colors = darkOutlinedTextFieldColors(),
                     singleLine = true,
@@ -1989,6 +2034,7 @@ fun TweakSetupForm(
                     (protocolCategory == TweakProtocolCategory.OPENVPN || protocolCategory == TweakProtocolCategory.SSH)
                 val finalSni = when (protocolCategory) {
                     TweakProtocolCategory.V2RAY -> if (v2rayTlsEnabled) v2raySni.trim() else ""
+                    TweakProtocolCategory.UDP -> ""
                     else -> sniHost.trim()
                 }
                 val finalWsHost = if (protocolCategory == TweakProtocolCategory.V2RAY) v2rayHost.trim() else ""
@@ -2000,6 +2046,9 @@ fun TweakSetupForm(
                 }
                 val resolvedName = tweakName.trim().ifBlank { defaultName }
 
+                if (editingTweak == null) {
+                    draftPrefs.clearTweakDraft()
+                }
                 onSave(
                     TweakProfile(
                         id = editingTweak?.id ?: "tweak_${UUID.randomUUID()}",
@@ -2018,7 +2067,7 @@ fun TweakSetupForm(
                         remoteProxyHost = if (hasProxy && !useDefaultProxy) customProxy.trim() else "",
                         remoteProxyPort = if (hasProxy) (proxyPort.toIntOrNull() ?: 80) else 0,
                         sniHost = finalSni,
-                        tlsVersion = tlsVersion.displayName,
+                        tlsVersion = if (protocolCategory == TweakProtocolCategory.V2RAY) "" else tlsVersion.displayName,
                         wsPath = if (protocolCategory == TweakProtocolCategory.V2RAY) v2rayPath.trim().ifBlank { "/" } else "/",
                         wsHost = finalWsHost,
                         v2rayUseUri = protocolCategory == TweakProtocolCategory.V2RAY && v2rayUseUri,

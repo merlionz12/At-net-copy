@@ -33,6 +33,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -89,6 +91,8 @@ data class VpnDashboardUiState(
 class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = ConfigRepository(application)
+    @Volatile
+    private var activeServiceClass: Class<out AtNetVpnService>? = null
 
     private val _uiState = MutableStateFlow(VpnDashboardUiState())
     val uiState: StateFlow<VpnDashboardUiState> = _uiState.asStateFlow()
@@ -102,8 +106,42 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         loadAll()
+        observeLiveRemainingTime()
+        observeStatusForTimerNotification()
         inspectNativeLibs()
         refreshPublicIp()
+    }
+
+    private fun observeStatusForTimerNotification() {
+        viewModelScope.launch {
+            VpnRuntimeState.telemetry
+                .map { it.status }
+                .distinctUntilChanged()
+                .collect { status ->
+                    if (!com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(status)) {
+                        com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(getApplication())
+                    }
+                }
+        }
+    }
+
+    private fun observeLiveRemainingTime() {
+        viewModelScope.launch {
+            VpnRuntimeState.telemetry
+                .map { it.remainingTimeMillis }
+                .distinctUntilChanged()
+                .collect { liveRemaining ->
+                    if (liveRemaining != null) {
+                        _uiState.update { state ->
+                            if (state.preferences.remainingMillis == liveRemaining) {
+                                state
+                            } else {
+                                state.copy(preferences = state.preferences.copy(remainingMillis = liveRemaining))
+                            }
+                        }
+                    }
+                }
+        }
     }
 
     private fun loadAll() {
@@ -130,6 +168,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     tweaks = tweaks,
                     preferences = syncedPrefs,
                 )
+            }
+            if (VpnRuntimeState.telemetry.value.remainingTimeMillis == null) {
+                VpnRuntimeState.updateTelemetry {
+                    it.copy(remainingTimeMillis = syncedPrefs.remainingMillis)
+                }
             }
             if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
                 syncDisconnectedTelemetry(selectedSrv, selectedTwk)
@@ -320,9 +363,31 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     fun extendSessionTwoHours() {
         viewModelScope.launch {
             val current = repository.loadPreferences()
-            val added = current.remainingMillis + 7_200_000L
+            val status = telemetry.value.status
+            val baseMillis = if (status == ConnectionStatus.CONNECTED) {
+                telemetry.value.remainingTimeMillis ?: current.remainingMillis
+            } else {
+                current.remainingMillis
+            }
+            val added = baseMillis + 7_200_000L
             val updated = current.copy(remainingMillis = added)
             repository.savePreferences(updated)
+            if (status == ConnectionStatus.CONNECTED ||
+                status == ConnectionStatus.CONNECTING ||
+                status == ConnectionStatus.RECONNECTING
+            ) {
+                com.example.vpn.VpnRuntimeState.addPendingTimeMillis(7_200_000L)
+            }
+            VpnRuntimeState.updateTelemetry { it.copy(remainingTimeMillis = added) }
+            if (com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(status)) {
+                com.example.vpn.AdsTimerNotificationHelper.showTimerNotification(
+                    context = getApplication(),
+                    remainingMillis = added,
+                    isCountingDown = false,
+                )
+            } else {
+                com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(getApplication())
+            }
             _uiState.update {
                 it.copy(
                     preferences = updated,
@@ -458,9 +523,29 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun resolveActiveProtocolForService(): ProtocolType {
+        val state = _uiState.value
+        val tweak = state.selectedTweak
+        return when {
+            tweak?.isV2rayTweak() == true -> ProtocolType.V2RAY
+            else -> state.selectedServer?.protocol
+                ?: tweak?.targetProtocol
+                ?: tweak?.compatibleProtocols()?.firstOrNull()
+                ?: ProtocolType.OPENVPN
+        }
+    }
+
+    fun dismissTimerNotification() {
+        com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(getApplication())
+    }
+
     fun startVpnService() {
         val ctx = getApplication<Application>()
-        val intent = Intent(ctx, AtNetVpnService::class.java).apply {
+        com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(ctx)
+        val targetProtocol = resolveActiveProtocolForService()
+        val serviceClass = AtNetVpnService.serviceClassFor(targetProtocol)
+        activeServiceClass = serviceClass
+        val intent = Intent(ctx, serviceClass).apply {
             action = AtNetVpnService.ACTION_CONNECT
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -472,10 +557,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopVpnService() {
         val ctx = getApplication<Application>()
-        val intent = Intent(ctx, AtNetVpnService::class.java).apply {
+        com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(ctx)
+        val serviceClass = activeServiceClass
+            ?: AtNetVpnService.serviceClassFor(telemetry.value.activeProtocol)
+        val intent = Intent(ctx, serviceClass).apply {
             action = AtNetVpnService.ACTION_DISCONNECT
         }
-        ctx.startService(intent)
+        runCatching { ctx.startService(intent) }
+        activeServiceClass = null
     }
 
     fun clearLogs() = VpnRuntimeState.clearLogs()

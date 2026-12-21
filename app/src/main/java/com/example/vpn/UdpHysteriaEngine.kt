@@ -22,9 +22,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dedicated UDP Hysteria tunnel engine modeled after SocksDNSService / DNSTunnelThread / ConfigUtil,
- * adapted to native Hysteria v2 (`libhysteria.so`) with IPv4 pre-resolution, raw `udpconfig.json`
- * compatibility (including v1 -> v2 key translation), live log/auth/reconnect monitoring,
- * and automatic failover triggers.
+ * wired directly to the bundled Hysteria v1 binary (`libhysteria.so`, Go 1.20.5) with IPv4
+ * pre-resolution, native `udpconfig.json` v1 schema (`auth_str`, `obfs`, `up_mbps`, `down_mbps`,
+ * `retry`, `retry_interval`, `socks5.disable_udp`, `http`, `insecure`, `ca`, `recv_window_conn`,
+ * `recv_window`, `hop_interval`), live log/auth/reconnect monitoring, and automatic failover.
  */
 class UdpHysteriaEngine(
     private val context: Context,
@@ -43,6 +44,8 @@ class UdpHysteriaEngine(
     private val stopping = AtomicBoolean(false)
     private val runningNoticeEmitted = AtomicBoolean(false)
 
+    private val udpPrefs by lazy { UdpConfigPrefs(context) }
+
     suspend fun start(
         hysteriaBinary: File,
         server: ServerProfile,
@@ -54,6 +57,22 @@ class UdpHysteriaEngine(
         connected.set(false)
         runningNoticeEmitted.set(false)
 
+        val rawJsonTrimmed = server.udpConfigJson.trim()
+        val retryPolicy = if (rawJsonTrimmed.isNotBlank()) {
+            val validation = validateUdpConfigJson(rawJsonTrimmed)
+            validation.warnings.forEach { warn ->
+                onLog(LogLevel.WARN, "UDP JSON warning: $warn", LogStyle.WARNING)
+            }
+            if (!validation.isValid) {
+                val err = validation.errors.joinToString("; ")
+                onLog(LogLevel.ERROR, "Invalid UDP Config JSON: $err", LogStyle.ERROR)
+                throw IllegalArgumentException("Invalid UDP Config JSON: $err")
+            }
+            validation.retryPolicy
+        } else {
+            UdpConfigValidator.UdpRetryPolicy(maxRetries = 0, retryIntervalSeconds = 1)
+        }
+
         val rawHostToResolve = resolveRawHostForDns(server)
         val resolvedIpv4 = if (rawHostToResolve.isNotBlank()) {
             resolveServerIpv4(rawHostToResolve)
@@ -62,8 +81,11 @@ class UdpHysteriaEngine(
         }
         if (!resolvedIpv4.isNullOrBlank()) {
             VpnRuntimeState.addSensitiveTerms(listOf(resolvedIpv4))
+            udpPrefs.setSSHHost(resolvedIpv4)
+        } else if (rawHostToResolve.isNotBlank()) {
+            udpPrefs.setSSHHost(rawHostToResolve)
         }
-        extractSensitiveTermsFromUdpJson(server.udpConfigJson).takeIf { it.isNotEmpty() }?.let { extra ->
+        extractSensitiveTermsFromUdpJson(rawJsonTrimmed).takeIf { it.isNotEmpty() }?.let { extra ->
             VpnRuntimeState.addSensitiveTerms(extra)
         }
 
@@ -74,10 +96,60 @@ class UdpHysteriaEngine(
             resolvedServerIpv4 = resolvedIpv4,
             disableUdp = disableUdp,
         )
+        udpPrefs.setUDPConfig(effectiveConfig)
+        udpPrefs.setUdp(true)
 
         val cfgFile = writeUdpConfigFile(context.filesDir, effectiveConfig)
+        val maxAttempts = (retryPolicy.maxRetries.coerceIn(0, 10)) + 1
+        var lastError: Throwable? = null
+
+        for (attempt in 1..maxAttempts) {
+            if (stopping.get()) {
+                throw IllegalStateException("UDP Hysteria stopped")
+            }
+            if (attempt > 1) {
+                onLog(
+                    LogLevel.WARN,
+                    "Retrying UDP Hysteria ($attempt/$maxAttempts) in ${retryPolicy.retryIntervalSeconds}s...",
+                    LogStyle.READY_ORANGE,
+                )
+                onStatusDetail("Retrying UDP ($attempt/$maxAttempts)...")
+                delay(retryPolicy.retryIntervalSeconds.coerceIn(1, 30) * 1000L)
+                if (stopping.get()) throw IllegalStateException("UDP Hysteria stopped")
+            }
+
+            try {
+                runSingleAttempt(hysteriaBinary, cfgFile, socksPort)
+                return@withContext socksPort
+            } catch (t: Throwable) {
+                lastError = t
+                val msg = t.message.orEmpty()
+                val nonRetryable = msg.contains("Invalid Authentication", ignoreCase = true) ||
+                    msg.contains("command error", ignoreCase = true) ||
+                    msg.contains("unknown flag", ignoreCase = true) ||
+                    msg.contains("failed to parse", ignoreCase = true)
+                destroyProcessSilently()
+                runCatching { gobblerJob?.cancel() }
+                gobblerJob = null
+                if (nonRetryable || stopping.get() || attempt >= maxAttempts) {
+                    stop(emitDisconnectLog = false)
+                    throw t
+                }
+            }
+        }
+        stop(emitDisconnectLog = false)
+        throw (lastError ?: IllegalStateException("UDP Hysteria failed to start"))
+    }
+
+    private suspend fun runSingleAttempt(
+        hysteriaBinary: File,
+        cfgFile: File,
+        socksPort: Int,
+    ) {
+        runningNoticeEmitted.set(false)
+        // Hysteria v1 CLI convention matching DNSTunnelThread.java: libhysteria.so -c udpconfig.json client
         val pb = ProcessBuilder(
-            listOf(hysteriaBinary.absolutePath, "client", "-c", cfgFile.absolutePath),
+            listOf(hysteriaBinary.absolutePath, "-c", cfgFile.absolutePath, "client"),
         ).redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
 
@@ -102,7 +174,7 @@ class UdpHysteriaEngine(
                 if (!ready.isCompleted) {
                     ready.complete(
                         Result.failure(
-                            IllegalStateException("Hysteria2 exited (code ${exitCode ?: -1})"),
+                            IllegalStateException("Hysteria exited (code ${exitCode ?: -1})"),
                         ),
                     )
                 } else if (wasConnected) {
@@ -111,20 +183,14 @@ class UdpHysteriaEngine(
             }
         }
 
-        try {
-            withTimeout(14_000L) {
-                ready.await().getOrThrow()
-            }
-            waitForLocalSocks("127.0.0.1", socksPort, timeoutMs = 2_500L)
-            connected.set(true)
-            onLog(LogLevel.PROTOCOL, "UDP Connected Successfully", LogStyle.SUCCESS_GREEN)
-            onLog(LogLevel.INFO, "You are ready to go", LogStyle.READY_ORANGE)
-            onLog(LogLevel.INFO, "Connected", LogStyle.BOLD)
-            socksPort
-        } catch (t: Throwable) {
-            stop(emitDisconnectLog = false)
-            throw t
+        withTimeout(14_000L) {
+            ready.await().getOrThrow()
         }
+        waitForLocalSocks("127.0.0.1", socksPort, timeoutMs = 2_500L)
+        connected.set(true)
+        onLog(LogLevel.PROTOCOL, "UDP Connected Successfully", LogStyle.SUCCESS_GREEN)
+        onLog(LogLevel.INFO, "You are ready to go", LogStyle.READY_ORANGE)
+        onLog(LogLevel.INFO, "Connected", LogStyle.BOLD)
     }
 
     private fun handleEngineOutputLine(line: String, ready: CompletableDeferred<Result<Unit>>) {
@@ -247,6 +313,9 @@ class UdpHysteriaEngine(
     companion object {
         private val IPV4_LITERAL_REGEX = Regex("^(\\d{1,3}\\.){3}\\d{1,3}$")
 
+        fun validateUdpConfigJson(rawJson: String): UdpConfigValidator.UdpConfigValidationResult =
+            UdpConfigValidator.validateJson(rawJson)
+
         fun classifyHysteriaLogLine(line: String): HysteriaLogEvent {
             val lower = line.lowercase()
             return when {
@@ -254,22 +323,25 @@ class UdpHysteriaEngine(
                     lower.contains("authentication failed") ||
                     lower.contains("bad authentication") -> HysteriaLogEvent.AuthError
 
-                lower.contains("unknown command") ->
+                lower.contains("unknown command") ||
+                    lower.contains("unknown flag") ->
                     HysteriaLogEvent.FatalError("UDP Hysteria command error: $line")
 
                 lower.contains("network is unreachable") -> HysteriaLogEvent.NetworkUnreachable
 
                 lower.contains("reconnecting") -> HysteriaLogEvent.Reconnecting
 
-                lower.contains("failed to connect") ||
+                lower.contains("out of retries") ||
+                    lower.contains("failed to connect") ||
                     lower.contains("exiting") ||
                     lower.contains("fatal") ||
                     lower.contains("failed to parse") ||
                     lower.contains("failed to serve") ->
                     HysteriaLogEvent.FatalError(line)
 
-                lower.contains("connected to server") ||
+                lower.contains("socks5 server up and running") ||
                     lower.contains("socks5 server listening") ||
+                    lower.contains("connected to server") ||
                     lower.contains("client connected") ||
                     (lower.contains("connected") && !lower.contains("disconnected")) ->
                     HysteriaLogEvent.Connected
@@ -376,9 +448,10 @@ class UdpHysteriaEngine(
         }
 
         /**
-         * Builds a valid Hysteria v2 config JSON matching `libhysteria.so` schema.
+         * Builds a valid native Hysteria v1 config JSON matching the bundled `libhysteria.so` schema.
          * Supports both structured [ServerProfile] fields and raw `udpconfig.json` overrides
-         * (automatically normalizing Hysteria v1 keys from ConfigUtil / DNSTunnelThread templates).
+         * (including unwrapping legacy v2 fields like `bandwidth`, `tls`, `quic`, `obfs.salamander`
+         * into their native Hysteria v1 equivalents).
          */
         fun buildEffectiveConfigJson(
             server: ServerProfile,
@@ -391,7 +464,7 @@ class UdpHysteriaEngine(
             if (rawJson.isNotBlank()) {
                 val parsed = runCatching { JSONObject(rawJson) }.getOrNull()
                 if (parsed != null) {
-                    return normalizeRawUdpJsonToV2(
+                    return normalizeRawUdpJsonToV1(
                         jo = parsed,
                         server = server,
                         tweak = tweak,
@@ -433,68 +506,50 @@ class UdpHysteriaEngine(
                 server.password.isNotBlank() -> server.password
                 else -> server.username
             }
-            val effectiveSni = tweak.sniHost.trim().ifBlank { parsedHost }
+            val effectiveSni = tweak.sniHost.trim().ifBlank {
+                parsedHost.takeIf { it.isNotBlank() && !IPV4_LITERAL_REGEX.matches(it) }.orEmpty()
+            }
             val effectiveUpMbps = (tweak.udpUpMbps?.takeIf { it > 0 } ?: server.upMbps).coerceAtLeast(1)
             val effectiveDownMbps = (tweak.udpDownMbps?.takeIf { it > 0 } ?: server.downMbps).coerceAtLeast(1)
             val recvConn = tweak.udpRecvWindowConn?.takeIf { it > 0L }
 
-            val quicObj = JSONObject()
-                .put("maxIdleTimeout", "30s")
-                .put("keepAlivePeriod", "10s")
-                .put("disablePathMTUDiscovery", server.disableMtuDiscovery)
-            if (recvConn != null) {
-                quicObj.put("initConnReceiveWindow", recvConn)
-                quicObj.put("maxConnReceiveWindow", (recvConn * 2L).coerceAtLeast(recvConn))
-            }
-
             val root = JSONObject()
                 .put("server", serverEndpoint)
-                .put("auth", effectiveAuth)
-                .put("lazy", false)
-                .put(
-                    "bandwidth",
-                    JSONObject()
-                        .put("up", "$effectiveUpMbps mbps")
-                        .put("down", "$effectiveDownMbps mbps"),
-                )
-                .put(
-                    "tls",
-                    JSONObject()
-                        .put("sni", effectiveSni)
-                        .put("insecure", server.allowInsecure),
-                )
+                .put("obfs", server.obfsPassword.trim())
+                .put("auth_str", effectiveAuth)
+                .put("up_mbps", effectiveUpMbps)
+                .put("down_mbps", effectiveDownMbps)
+                .put("retry", 3)
+                .put("retry_interval", 1)
                 .put(
                     "socks5",
                     JSONObject()
                         .put("listen", "127.0.0.1:$socksPort")
-                        .put("disableUDP", disableUdp),
+                        .put("disable_udp", disableUdp),
                 )
-                .put("quic", quicObj)
+                .put("insecure", server.allowInsecure)
 
+            if (effectiveSni.isNotBlank()) {
+                root.put("server_name", effectiveSni)
+            }
+            if (recvConn != null) {
+                val recvTotal = if (recvConn == 196608L) 491520L else (recvConn * 2L).coerceAtLeast(recvConn)
+                root.put("recv_window_conn", recvConn)
+                root.put("recv_window", recvTotal)
+            }
             if (server.fastOpen) {
-                root.put("fastOpen", true)
+                root.put("fast_open", true)
+            }
+            if (server.disableMtuDiscovery) {
+                root.put("disable_mtu_discovery", true)
             }
             if (effectivePortOrRange.contains('-')) {
-                val hopSec = server.hopIntervalSeconds.coerceIn(5, 3600)
-                root.put(
-                    "transport",
-                    JSONObject()
-                        .put("type", "udp")
-                        .put("udp", JSONObject().put("hopInterval", "${hopSec}s")),
-                )
-            }
-            if (server.obfsPassword.isNotBlank()) {
-                root.put(
-                    "obfs",
-                    JSONObject()
-                        .put("type", "salamander")
-                        .put("salamander", JSONObject().put("password", server.obfsPassword)),
-                )
+                root.put("hop_interval", server.hopIntervalSeconds.coerceIn(5, 3600))
             }
             return root.toString(2)
         }
 
-        private fun normalizeRawUdpJsonToV2(
+        private fun normalizeRawUdpJsonToV1(
             jo: JSONObject,
             server: ServerProfile,
             tweak: TweakProfile,
@@ -522,118 +577,143 @@ class UdpHysteriaEngine(
             val formattedDial = if (dialHost.contains(':') && !dialHost.startsWith("[")) "[$dialHost]" else dialHost
             out.put("server", "$formattedDial:$portPart")
 
-            // Translate Hysteria v1 `auth_str` -> `auth`
-            if (!out.has("auth") || out.optString("auth").isBlank()) {
-                val legacyAuth = out.optString("auth_str").trim()
-                if (legacyAuth.isNotBlank()) {
-                    out.put("auth", legacyAuth)
-                }
+            // Native Hysteria v1 uses `auth_str` (string); `auth` in v1 expects base64 bytes, so migrate & drop `auth`.
+            val existingAuthStr = out.optString("auth_str", "").trim()
+            val legacyV2Auth = out.optString("auth", "").trim()
+            val fallbackServerAuth = when {
+                server.username.isNotBlank() && server.password.isNotBlank() && !server.password.contains(":") ->
+                    "${server.username}:${server.password}"
+                server.password.isNotBlank() -> server.password
+                else -> server.username
             }
-            out.remove("auth_str")
-
-            // Translate Hysteria v1 `up_mbps` / `down_mbps` -> `bandwidth` and apply preset overrides
-            val existingBw = out.optJSONObject("bandwidth")
-            val jsonUp = existingBw?.optString("up")?.filter { it.isDigit() }?.toIntOrNull()
-                ?: out.optInt("up_mbps", server.upMbps)
-            val jsonDown = existingBw?.optString("down")?.filter { it.isDigit() }?.toIntOrNull()
-                ?: out.optInt("down_mbps", server.downMbps)
-            val finalUp = (tweak.udpUpMbps?.takeIf { it > 0 } ?: jsonUp).coerceAtLeast(1)
-            val finalDown = (tweak.udpDownMbps?.takeIf { it > 0 } ?: jsonDown).coerceAtLeast(1)
-            if (!out.has("bandwidth") || tweak.udpUpMbps != null || tweak.udpDownMbps != null) {
-                out.put(
-                    "bandwidth",
-                    JSONObject()
-                        .put("up", "$finalUp mbps")
-                        .put("down", "$finalDown mbps"),
-                )
+            val effectiveAuthStr = existingAuthStr.ifBlank { legacyV2Auth }.ifBlank { fallbackServerAuth }
+            if (effectiveAuthStr.isNotBlank()) {
+                out.put("auth_str", effectiveAuthStr)
             }
-            out.remove("up_mbps")
-            out.remove("down_mbps")
+            out.remove("auth")
 
-            // Translate Hysteria v1 string `obfs` -> `obfs.salamander`
+            // Native Hysteria v1 uses integer `up_mbps` / `down_mbps` (not `bandwidth` object).
+            val bwObj = out.optJSONObject("bandwidth")
+            val jsonUp = out.optInt("up_mbps", 0).takeIf { it > 0 }
+                ?: bwObj?.optString("up")?.filter { it.isDigit() }?.toIntOrNull()?.takeIf { it > 0 }
+                ?: server.upMbps
+            val jsonDown = out.optInt("down_mbps", 0).takeIf { it > 0 }
+                ?: bwObj?.optString("down")?.filter { it.isDigit() }?.toIntOrNull()?.takeIf { it > 0 }
+                ?: server.downMbps
+            out.put("up_mbps", (tweak.udpUpMbps?.takeIf { it > 0 } ?: jsonUp).coerceAtLeast(1))
+            out.put("down_mbps", (tweak.udpDownMbps?.takeIf { it > 0 } ?: jsonDown).coerceAtLeast(1))
+            out.remove("bandwidth")
+
+            // Native Hysteria v1 expects `obfs` as a plain string.
             val obfsAny = out.opt("obfs")
-            if (obfsAny is String) {
-                if (obfsAny.isNotBlank()) {
-                    out.put(
-                        "obfs",
-                        JSONObject()
-                            .put("type", "salamander")
-                            .put("salamander", JSONObject().put("password", obfsAny)),
-                    )
+            when (obfsAny) {
+                is JSONObject -> {
+                    val pw = obfsAny.optJSONObject("salamander")?.optString("password", "").orEmpty().trim()
+                    out.put("obfs", pw)
+                }
+                is String -> out.put("obfs", obfsAny.trim())
+                else -> out.put("obfs", server.obfsPassword.trim())
+            }
+
+            // Native Hysteria v1 retry fields.
+            val retryVal = if (out.has("retry")) out.optInt("retry", 3) else 3
+            val retryIntervalVal = if (out.has("retry_interval")) out.optInt("retry_interval", 1) else 1
+            out.put("retry", retryVal.coerceIn(0, 10))
+            out.put("retry_interval", retryIntervalVal.coerceIn(1, 30))
+
+            // Native Hysteria v1 top-level TLS keys (`server_name`, `insecure`, `ca`).
+            val tlsObj = out.optJSONObject("tls")
+            val explicitTweakSni = tweak.sniHost.trim()
+            val resolvedSni = when {
+                explicitTweakSni.isNotBlank() -> explicitTweakSni
+                out.optString("server_name", "").isNotBlank() -> out.optString("server_name").trim()
+                tlsObj?.optString("sni", "")?.isNotBlank() == true -> tlsObj.optString("sni").trim()
+                parsedJsonHost.isNotBlank() && !IPV4_LITERAL_REGEX.matches(parsedJsonHost) -> parsedJsonHost
+                else -> ""
+            }
+            if (resolvedSni.isNotBlank()) {
+                out.put("server_name", resolvedSni)
+            }
+            if (!out.has("insecure")) {
+                out.put("insecure", tlsObj?.optBoolean("insecure", server.allowInsecure) ?: server.allowInsecure)
+            }
+            val effectiveCa = out.optString("ca", "").trim().ifBlank { tlsObj?.optString("ca", "").orEmpty().trim() }
+            if (effectiveCa.isNotBlank()) {
+                out.put("ca", effectiveCa)
+            } else {
+                out.remove("ca")
+            }
+            out.remove("tls")
+
+            // Native Hysteria v1 QUIC receive window & MTU discovery fields.
+            val quicObj = out.optJSONObject("quic")
+            val tweakRecvConn = tweak.udpRecvWindowConn?.takeIf { it > 0L }
+            val recvConn = tweakRecvConn
+                ?: out.optLong("recv_window_conn", 0L).takeIf { it > 0L }
+                ?: quicObj?.optLong("initConnReceiveWindow", 0L)?.takeIf { it > 0L }
+                ?: 0L
+            val recvTotal = out.optLong("recv_window", 0L).takeIf { it > 0L }
+                ?: quicObj?.optLong("maxConnReceiveWindow", 0L)?.takeIf { it > 0L }
+                ?: 0L
+            if (recvConn > 0L) {
+                out.put("recv_window_conn", recvConn)
+                val safeTotal = if (recvTotal >= recvConn) {
+                    recvTotal
+                } else if (recvConn == 196608L) {
+                    491520L
                 } else {
-                    out.remove("obfs")
+                    (recvConn * 2L).coerceAtLeast(recvConn)
+                }
+                out.put("recv_window", safeTotal)
+            } else if (recvTotal > 0L) {
+                out.put("recv_window", recvTotal)
+            }
+            if (!out.has("disable_mtu_discovery")) {
+                val disableMtu = quicObj?.optBoolean("disablePathMTUDiscovery", server.disableMtuDiscovery)
+                    ?: server.disableMtuDiscovery
+                if (disableMtu) out.put("disable_mtu_discovery", true)
+            }
+            out.remove("quic")
+
+            // Native Hysteria v1 `fast_open`.
+            if (!out.has("fast_open") && out.has("fastOpen")) {
+                out.put("fast_open", out.optBoolean("fastOpen", false))
+            }
+            out.remove("fastOpen")
+
+            // Native Hysteria v1 `hop_interval` (seconds int) when port hopping range is used.
+            val transportHopStr = out.optJSONObject("transport")?.optJSONObject("udp")?.optString("hopInterval", "").orEmpty()
+            val parsedTransportHop = transportHopStr.filter { it.isDigit() }.toIntOrNull()
+            if (portPart.contains('-')) {
+                val hopSec = (out.optInt("hop_interval", 0).takeIf { it > 0 }
+                    ?: parsedTransportHop?.takeIf { it > 0 }
+                    ?: server.hopIntervalSeconds).coerceIn(5, 3600)
+                out.put("hop_interval", hopSec)
+            }
+
+            // Drop v2-only keys so Hysteria v1 config parser stays clean.
+            out.remove("transport")
+            out.remove("lazy")
+
+            // Native Hysteria v1 `socks5` uses `disable_udp` (snake_case).
+            val socksObj = out.optJSONObject("socks5") ?: JSONObject()
+            val targetSocksListen = "127.0.0.1:$socksPort"
+            socksObj.put("listen", targetSocksListen)
+            socksObj.put("disable_udp", disableUdp)
+            socksObj.remove("disableUDP")
+            out.put("socks5", socksObj)
+
+            val httpObj = out.optJSONObject("http")
+            if (httpObj != null) {
+                val httpListen = httpObj.optString("listen", "").trim()
+                val (_, hPort) = UdpConfigValidator.parseHostAndPortPart(httpListen)
+                if (httpListen.isBlank() ||
+                    !UdpConfigValidator.isValidPortOrRange(hPort, allowRange = false) ||
+                    httpListen.equals(targetSocksListen, ignoreCase = true)
+                ) {
+                    out.remove("http")
                 }
             }
-
-            // Translate Hysteria v1 top-level TLS keys (`server_name`, `insecure`, `ca`) -> `tls`
-            val tlsObj = out.optJSONObject("tls") ?: JSONObject()
-            val explicitTweakSni = tweak.sniHost.trim()
-            if (explicitTweakSni.isNotBlank()) {
-                tlsObj.put("sni", explicitTweakSni)
-            } else if (!tlsObj.has("sni") || tlsObj.optString("sni").isBlank()) {
-                val legacySni = out.optString("server_name").trim().ifBlank { parsedJsonHost }
-                if (legacySni.isNotBlank()) tlsObj.put("sni", legacySni)
-            }
-            if (!tlsObj.has("insecure")) {
-                tlsObj.put("insecure", out.optBoolean("insecure", server.allowInsecure))
-            }
-            if (out.has("ca") && !tlsObj.has("ca")) {
-                tlsObj.put("ca", out.optString("ca"))
-            }
-            out.put("tls", tlsObj)
-            out.remove("server_name")
-            out.remove("insecure")
-            out.remove("ca")
-
-            // Translate Hysteria v1 receive window / MTU flags -> `quic`
-            val quicObj = out.optJSONObject("quic") ?: JSONObject()
-            val tweakRecvConn = tweak.udpRecvWindowConn?.takeIf { it > 0L }
-            val recvConn = tweakRecvConn ?: out.optLong("recv_window_conn", 0L)
-            val recvStream = out.optLong("recv_window", 0L)
-            if (tweakRecvConn != null) {
-                quicObj.put("initConnReceiveWindow", tweakRecvConn)
-                quicObj.put("maxConnReceiveWindow", (tweakRecvConn * 2L).coerceAtLeast(tweakRecvConn))
-            } else if (recvConn > 0L && !quicObj.has("initConnReceiveWindow")) {
-                quicObj.put("initConnReceiveWindow", recvConn)
-            }
-            if (recvStream > 0L && !quicObj.has("initStreamReceiveWindow")) {
-                quicObj.put("initStreamReceiveWindow", recvStream)
-            }
-            if (out.has("disable_mtu_discovery") && !quicObj.has("disablePathMTUDiscovery")) {
-                quicObj.put("disablePathMTUDiscovery", out.optBoolean("disable_mtu_discovery", false))
-            }
-            if (!quicObj.has("maxIdleTimeout")) quicObj.put("maxIdleTimeout", "30s")
-            if (!quicObj.has("keepAlivePeriod")) quicObj.put("keepAlivePeriod", "10s")
-            out.put("quic", quicObj)
-            out.remove("recv_window_conn")
-            out.remove("recv_window")
-            out.remove("disable_mtu_discovery")
-
-            // Translate Hysteria v1 `fast_open` -> `fastOpen`
-            if (out.has("fast_open") && !out.has("fastOpen")) {
-                out.put("fastOpen", out.optBoolean("fast_open", false))
-            }
-            out.remove("fast_open")
-
-            // Remove unsupported v1 top-level keys so Hysteria v2 parser never rejects them
-            listOf("protocol", "retry", "retry_interval", "alpn", "resolve_preference", "acl", "http").forEach {
-                out.remove(it)
-            }
-
-            if (portPart.contains('-') && !out.has("transport")) {
-                val hopSec = server.hopIntervalSeconds.coerceIn(5, 3600)
-                out.put(
-                    "transport",
-                    JSONObject()
-                        .put("type", "udp")
-                        .put("udp", JSONObject().put("hopInterval", "${hopSec}s")),
-                )
-            }
-
-            val socksObj = out.optJSONObject("socks5") ?: JSONObject()
-            socksObj.put("listen", "127.0.0.1:$socksPort")
-            socksObj.put("disableUDP", disableUdp)
-            out.put("socks5", socksObj)
 
             return out
         }
