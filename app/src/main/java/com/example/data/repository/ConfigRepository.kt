@@ -8,6 +8,7 @@ import com.example.data.model.SetupMode
 import com.example.data.model.TlsVersionOption
 import com.example.data.model.TweakProfile
 import com.example.data.model.V2rayProtocolOption
+import com.example.data.model.V2rayTypeOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -488,6 +489,7 @@ class ConfigRepository(private val context: Context) {
             "tlsVersion",
             "wsPath",
             "wsHost",
+            "v2rayType",
             "v2rayUseUri",
             "v2rayUri",
             "v2rayProtocol",
@@ -651,6 +653,7 @@ class ConfigRepository(private val context: Context) {
             "tlsVersion" to t.tlsVersion,
             "wsPath" to t.wsPath,
             "wsHost" to t.wsHost,
+            "v2rayType" to t.v2rayType,
             "v2rayUseUri" to t.v2rayUseUri.toString(),
             "v2rayUri" to t.v2rayUri,
             "v2rayProtocol" to t.v2rayProtocol,
@@ -704,6 +707,7 @@ class ConfigRepository(private val context: Context) {
                 tlsVersion = fields["tlsVersion"]?.takeIf { it.isNotBlank() } ?: TlsVersionOption.TLS_V1_2.displayName,
                 wsPath = str("wsPath", "/"),
                 wsHost = fields["wsHost"].orEmpty(),
+                v2rayType = fields["v2rayType"]?.takeIf { it.isNotBlank() } ?: V2rayTypeOption.V2RAY_URL.displayName,
                 v2rayUseUri = fields["v2rayUseUri"]?.toBooleanStrictOrNull() ?: false,
                 v2rayUri = fields["v2rayUri"].orEmpty(),
                 v2rayProtocol = fields["v2rayProtocol"]?.takeIf { it.isNotBlank() } ?: V2rayProtocolOption.VLESS.protocolKey,

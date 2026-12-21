@@ -63,6 +63,7 @@ abstract class AtNetVpnService : VpnService() {
     private var sshEngine: SshTunnelEngine? = null
     private var openVpnEngine: OpenVpnManagementEngine? = null
     private var openVpnRelay: OpenVpnTransportRelay? = null
+    private var v2rayProxyRelay: V2rayProxyPayloadRelay? = null
     private var udpHysteriaEngine: UdpHysteriaEngine? = null
     private var tun2SocksEngine: Tun2SocksEngine? = null
     private var tun2SocksActive: Boolean = false
@@ -269,27 +270,33 @@ abstract class AtNetVpnService : VpnService() {
                 stopSelfSafely()
                 return
             }
-            val uriHost = if (selectedTweak.v2rayUseUri && selectedTweak.v2rayUri.isNotBlank()) {
+            val isProxyPayloadMode = selectedTweak.isV2rayProxyPayloadMode()
+            val usesUriSource = selectedTweak.v2rayUseUri || isProxyPayloadMode
+            val uriHost = if (usesUriSource && selectedTweak.v2rayUri.isNotBlank()) {
                 runCatching { android.net.Uri.parse(selectedTweak.v2rayUri.trim()).host.orEmpty() }
                     .getOrDefault("")
             } else {
                 ""
             }
-            val uriPort = if (selectedTweak.v2rayUseUri && selectedTweak.v2rayUri.isNotBlank()) {
+            val uriPort = if (usesUriSource && selectedTweak.v2rayUri.isNotBlank()) {
                 runCatching { android.net.Uri.parse(selectedTweak.v2rayUri.trim()).port.takeIf { it > 0 } ?: 443 }
                     .getOrDefault(443)
             } else {
                 443
             }
-            val targetHostRaw = if (selectedTweak.v2rayUseUri) {
-                uriHost
-            } else {
-                selectedTweak.v2rayAddress.trim().takeUnless { it == "[host]" }.orEmpty()
+            val (overrideServerIp, overrideServerPort) = V2RayJsonConverter.parseHostAndOptionalPort(
+                selectedTweak.v2rayAddress.trim().takeUnless { it == "[host]" }.orEmpty(),
+                uriPort,
+            )
+            val targetHostRaw = when {
+                isProxyPayloadMode -> overrideServerIp.ifBlank { uriHost }
+                selectedTweak.v2rayUseUri -> uriHost
+                else -> selectedTweak.v2rayAddress.trim().takeUnless { it == "[host]" }.orEmpty()
             }
-            val targetPortDefault = if (selectedTweak.v2rayUseUri) {
-                uriPort
-            } else {
-                selectedTweak.v2rayPort.takeIf { it > 0 } ?: 443
+            val targetPortDefault = when {
+                isProxyPayloadMode -> overrideServerPort
+                selectedTweak.v2rayUseUri -> uriPort
+                else -> selectedTweak.v2rayPort.takeIf { it > 0 } ?: 443
             }
             val baseV2rayServer = ServerProfile(
                 id = selectedTweak.id,
@@ -300,9 +307,9 @@ abstract class AtNetVpnService : VpnService() {
                 host = targetHostRaw,
                 port = targetPortDefault,
                 sslPort = targetPortDefault,
-                v2rayRawUri = if (selectedTweak.v2rayUseUri) selectedTweak.v2rayUri else "",
+                v2rayRawUri = if (usesUriSource) selectedTweak.v2rayUri else "",
             )
-            val v2rayHostCandidates = if (!selectedTweak.v2rayUseUri) {
+            val v2rayHostCandidates = if (!usesUriSource) {
                 baseV2rayServer.parseHostCandidates()
             } else {
                 emptyList()
@@ -324,7 +331,7 @@ abstract class AtNetVpnService : VpnService() {
                         server = baseV2rayServer.copy(host = singleHost, port = effPort, sslPort = effPort),
                         forceOvpnHost = false,
                         overrideV2rayTweak = selectedTweak.copy(
-                            v2rayAddress = singleHost.ifBlank { selectedTweak.v2rayAddress },
+                            v2rayAddress = if (isProxyPayloadMode) selectedTweak.v2rayAddress else singleHost.ifBlank { selectedTweak.v2rayAddress },
                             v2rayPort = effPort,
                         ),
                     ),
@@ -585,6 +592,8 @@ abstract class AtNetVpnService : VpnService() {
             add(tweak.sniHost)
             add(tweak.wsHost)
             add(tweak.v2rayAddress)
+            val (parsedV2Addr, _) = V2RayJsonConverter.parseHostAndOptionalPort(tweak.v2rayAddress, 443)
+            if (parsedV2Addr.isNotBlank() && parsedV2Addr != "[host]") add(parsedV2Addr)
             add(tweak.v2rayUri)
             add(tweak.customPayload)
             candidates.forEach { cand ->
@@ -994,7 +1003,12 @@ abstract class AtNetVpnService : VpnService() {
                 }
                 VpnRuntimeState.log(LogLevel.PROTOCOL, "Starting V2Ray Core (libgojni.so)", LogStyle.BOLD)
                 val v2rayTweakMode = tweak.isV2rayTweak()
+                val isV2rayProxyPayload = tweak.isV2rayProxyPayloadMode()
                 val baseJson = when {
+                    isV2rayProxyPayload && tweak.v2rayUri.isNotBlank() ->
+                        V2RayJsonConverter.convertUriToJson(tweak.v2rayUri)
+                    isV2rayProxyPayload ->
+                        throw IllegalArgumentException("Please enter V2Ray URL for '${tweak.name}'")
                     v2rayTweakMode && tweak.v2rayUseUri && tweak.v2rayUri.isNotBlank() ->
                         V2RayJsonConverter.convertUriToJson(tweak.v2rayUri)
                     v2rayTweakMode && !tweak.v2rayUseUri ->
@@ -1018,7 +1032,7 @@ abstract class AtNetVpnService : VpnService() {
                     tweak = tweak,
                     serverHost = if (v2rayTweakMode) "" else server.host,
                 )
-                val finalJson = V2RayJsonConverter.applySettingsToXrayJson(
+                var finalJson = V2RayJsonConverter.applySettingsToXrayJson(
                     baseJson = tweakedJson,
                     localSocksPort = socksPort,
                     sniffingEnabled = prefs.v2raySniffingEnabled,
@@ -1030,6 +1044,80 @@ abstract class AtNetVpnService : VpnService() {
                     primaryDns = prefs.customDnsPrimary,
                     secondaryDns = prefs.customDnsSecondary,
                 )
+
+                if (isV2rayProxyPayload) {
+                    val (realTargetHost, realTargetPort) = V2RayJsonConverter.extractOutboundEndpoint(finalJson)
+                    val cleanSni = tweak.sniHost.trim().takeUnless { it == "[host]" }.orEmpty()
+                    val cleanProxy = tweak.remoteProxyHost.trim()
+                    val cleanPayload = tweak.customPayload.trim()
+                    val effectivePayloadLog = cleanPayload.ifBlank {
+                        if (cleanProxy.isNotBlank()) "CONNECT [host_port] HTTP/1.1" else ""
+                    }
+                    VpnRuntimeState.addSensitiveTerms(
+                        listOfNotNull(
+                            realTargetHost.takeIf { it.isNotBlank() },
+                            cleanSni.takeIf { it.isNotBlank() },
+                            cleanProxy.takeIf { it.isNotBlank() },
+                            cleanPayload.takeIf { it.isNotBlank() },
+                        ),
+                    )
+                    VpnRuntimeState.log(LogLevel.PROTOCOL, "Selected Network: ${tweak.name}", LogStyle.DEFAULT)
+                    if (realTargetHost.isNotBlank()) {
+                        VpnRuntimeState.log(
+                            LogLevel.PROTOCOL,
+                            "Server IP: ${VpnRuntimeState.maskDisplayValue(realTargetHost, minStars = 10, maxStars = 28)}",
+                            LogStyle.DEFAULT,
+                        )
+                    }
+                    if (cleanSni.isNotBlank()) {
+                        VpnRuntimeState.log(
+                            LogLevel.PROTOCOL,
+                            "SNI: ${VpnRuntimeState.maskDisplayValue(cleanSni, minStars = 10, maxStars = 32)}",
+                            LogStyle.DEFAULT,
+                        )
+                    }
+                    if (cleanProxy.isNotBlank()) {
+                        val (pHost, pPort) = OpenVpnTransportRelay.resolveCustomProxyEndpoint(
+                            rawProxy = cleanProxy,
+                            fallbackHost = realTargetHost,
+                            configuredPort = tweak.remoteProxyPort,
+                            defaultPort = realTargetPort,
+                        )
+                        VpnRuntimeState.addSensitiveTerms(listOf(pHost))
+                        VpnRuntimeState.log(
+                            LogLevel.PROTOCOL,
+                            "Remote Proxy: ${VpnRuntimeState.maskDisplayValue(pHost, minStars = 10, maxStars = 28)}:${OpenVpnTransportRelay.maskPort(pPort)}",
+                            LogStyle.DEFAULT,
+                        )
+                    }
+                    if (effectivePayloadLog.isNotBlank()) {
+                        VpnRuntimeState.log(
+                            LogLevel.PROTOCOL,
+                            "Payload: ${VpnRuntimeState.maskDisplayValue(effectivePayloadLog, minStars = 24, maxStars = 96)}",
+                            LogStyle.DEFAULT,
+                        )
+                    }
+                    if ((cleanProxy.isNotBlank() || cleanPayload.isNotBlank()) && realTargetHost.isNotBlank()) {
+                        val relay = V2rayProxyPayloadRelay(
+                            vpnService = this,
+                            scope = serviceScope,
+                            onLog = { level, msg, style -> VpnRuntimeState.log(level, msg, style) },
+                        )
+                        v2rayProxyRelay = relay
+                        val relayPort = relay.start(
+                            targetServerHost = realTargetHost,
+                            targetServerPort = realTargetPort,
+                            tweak = tweak,
+                            displayServer = server,
+                        )
+                        finalJson = V2RayJsonConverter.rewriteOutboundEndpoint(
+                            json = finalJson,
+                            address = "127.0.0.1",
+                            port = relayPort,
+                        )
+                    }
+                }
+
                 val configFile = File(filesDir, "active_xray.json")
                 configFile.writeText(finalJson)
 
@@ -1051,7 +1139,7 @@ abstract class AtNetVpnService : VpnService() {
 
             ProtocolType.HYSTERIA2 -> {
                 val hy2Bin = NativeBinaryLocator.findHysteriaBinary(applicationContext)
-                    ?: throw IllegalStateException("libhysteria.so failed ELF/ABI validation")
+                    ?: throw IllegalStateException("libhysteria.so not found in nativeLibraryDir")
                 if (server.host.isBlank() && server.udpConfigJson.isBlank()) {
                     throw IllegalArgumentException("UDP Hysteria host or UDP Config JSON is empty")
                 }
@@ -1090,7 +1178,7 @@ abstract class AtNetVpnService : VpnService() {
 
             ProtocolType.DNSTT -> {
                 val dnsttBin = NativeBinaryLocator.findDnsttBinary(applicationContext)
-                    ?: throw IllegalStateException("libdnstt.so failed ELF/ABI validation")
+                    ?: throw IllegalStateException("libdnstt.so not found in nativeLibraryDir")
                 if (server.nameserverDomain.isBlank() || server.publicKey.isBlank()) {
                     throw IllegalArgumentException("DNSTT requires Slow DNS NS Host and Slow DNS KEY")
                 }
@@ -1438,6 +1526,8 @@ abstract class AtNetVpnService : VpnService() {
         openVpnEngine = null
         runCatching { openVpnRelay?.stop() }
         openVpnRelay = null
+        runCatching { v2rayProxyRelay?.stop() }
+        v2rayProxyRelay = null
         runCatching { XrayCoreBridge.stop() }
         stopNativeProcessSafely()
         runCatching { tunInterface?.close() }

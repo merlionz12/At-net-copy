@@ -82,6 +82,7 @@ import com.example.data.model.TunnelType
 import com.example.data.model.TweakProfile
 import com.example.data.model.V2rayNetworkType
 import com.example.data.model.V2rayProtocolOption
+import com.example.data.model.V2rayTypeOption
 import com.example.data.repository.FormDraftPrefs
 import com.example.ui.theme.DarkInkPrimary
 import com.example.ui.theme.DarkInkSecondary
@@ -1293,6 +1294,7 @@ internal data class InitialTweakFields(
     val udpUpMbpsText: String,
     val udpDownMbpsText: String,
     val udpRecvWindowText: String,
+    val v2rayType: V2rayTypeOption,
     val v2rayUseUri: Boolean,
     val v2rayUri: String,
     val v2rayProtocol: V2rayProtocolOption,
@@ -1342,6 +1344,7 @@ private fun buildInitialTweakFields(twk: TweakProfile?): InitialTweakFields {
         udpUpMbpsText = (twk?.udpUpMbps ?: 2).toString(),
         udpDownMbpsText = (twk?.udpDownMbps ?: 4).toString(),
         udpRecvWindowText = (twk?.udpRecvWindowConn ?: 196608L).toString(),
+        v2rayType = V2rayTypeOption.fromString(twk?.v2rayType),
         v2rayUseUri = twk?.v2rayUseUri ?: false,
         v2rayUri = twk?.v2rayUri.orEmpty(),
         v2rayProtocol = V2rayProtocolOption.fromString(twk?.v2rayProtocol),
@@ -1413,6 +1416,7 @@ fun TweakSetupForm(
     var udpRecvWindowText by remember(editKey) { mutableStateOf(init.udpRecvWindowText) }
 
     // V2ray Tweak
+    var v2rayType by remember(editKey) { mutableStateOf(init.v2rayType) }
     var v2rayUseUri by remember(editKey) { mutableStateOf(init.v2rayUseUri) }
     var v2rayUri by remember(editKey) { mutableStateOf(init.v2rayUri) }
     var v2rayProtocol by remember(editKey) { mutableStateOf(init.v2rayProtocol) }
@@ -1800,40 +1804,36 @@ fun TweakSetupForm(
             }
 
             TweakProtocolCategory.V2RAY -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("V2Ray / Xray Configuration", color = DarkInkSecondary, fontSize = 13.sp)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clickable {
-                                v2rayUseUri = !v2rayUseUri
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_USE_URI, v2rayUseUri.toString())
-                            },
-                    ) {
-                        Checkbox(
-                            checked = v2rayUseUri,
-                            onCheckedChange = {
-                                v2rayUseUri = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_USE_URI, it.toString())
-                            },
-                        )
-                        Text("uri", fontSize = 14.sp)
-                    }
-                }
+                AtNetDropdownField(
+                    label = "V2ray Type",
+                    selectedLabel = v2rayType.displayName,
+                    options = V2rayTypeOption.entries.map { it.displayName to it },
+                    onSelect = { selected ->
+                        v2rayType = selected
+                        saveDraft(FormDraftPrefs.TWK_V2RAY_TYPE, selected.displayName)
+                        if (selected == V2rayTypeOption.V2RAY_PROXY_PAYLOAD) {
+                            v2rayUseUri = true
+                            saveDraft(FormDraftPrefs.TWK_V2RAY_USE_URI, "true")
+                            if (payload.isBlank()) {
+                                payload = DEFAULT_HTTP_WS_PAYLOAD
+                                saveDraft(FormDraftPrefs.TWK_PAYLOAD, payload)
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("v2ray_type_spinner"),
+                )
 
-                if (v2rayUseUri) {
+                if (v2rayType == V2rayTypeOption.V2RAY_PROXY_PAYLOAD) {
                     OutlinedTextField(
                         value = v2rayUri,
                         onValueChange = {
                             v2rayUri = it
                             saveDraft(FormDraftPrefs.TWK_V2RAY_URI, it)
                         },
-                        label = { Text("V2ray URI (vmess://, vless://, trojan://)") },
+                        label = { Text("V2ray URL") },
+                        placeholder = { Text("vmess://, vless://, or trojan://") },
                         colors = darkOutlinedTextFieldColors(),
                         minLines = 3,
                         maxLines = 5,
@@ -1845,138 +1845,262 @@ fun TweakSetupForm(
                                     saveDraft(FormDraftPrefs.TWK_V2RAY_URI, pasted)
                                 }
                             }) {
-                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste URI")
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste V2ray URL")
                             }
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("v2ray_proxy_payload_url_input"),
+                    )
+
+                    OutlinedTextField(
+                        value = v2raySni,
+                        onValueChange = {
+                            v2raySni = it
+                            saveDraft(FormDraftPrefs.TWK_V2RAY_SNI, it)
+                        },
+                        label = { Text("SNI Bughost") },
+                        placeholder = { Text("e.g. bug.example.com") },
+                        colors = darkOutlinedTextFieldColors(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("v2ray_sni_bughost_input"),
+                    )
+
+                    OutlinedTextField(
+                        value = v2rayAddress,
+                        onValueChange = {
+                            v2rayAddress = it
+                            saveDraft(FormDraftPrefs.TWK_V2RAY_ADDRESS, it)
+                        },
+                        label = { Text("Server IP") },
+                        placeholder = { Text("e.g. 203.0.113.10 or IP:port") },
+                        colors = darkOutlinedTextFieldColors(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("v2ray_server_ip_input"),
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = customProxy,
+                            onValueChange = {
+                                customProxy = it
+                                saveDraft(FormDraftPrefs.TWK_CUSTOM_PROXY, it)
+                            },
+                            label = { Text("Remote Proxy") },
+                            placeholder = { Text("e.g. proxy.example.com") },
+                            colors = darkOutlinedTextFieldColors(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1.6f)
+                                .testTag("v2ray_remote_proxy_input"),
+                        )
+                        OutlinedTextField(
+                            value = proxyPort,
+                            onValueChange = {
+                                proxyPort = it
+                                saveDraft(FormDraftPrefs.TWK_PROXY_PORT, it)
+                            },
+                            label = { Text("Remote Proxy Port") },
+                            placeholder = { Text("80") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = darkOutlinedTextFieldColors(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("v2ray_remote_proxy_port_input"),
+                        )
+                    }
+
+                    PayloadBoxWithTokens(
+                        payload = payload,
+                        onPayloadChange = {
+                            payload = it
+                            saveDraft(FormDraftPrefs.TWK_PAYLOAD, it)
+                        },
                     )
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        AtNetDropdownField(
-                            label = "V2ray Protocol",
-                            selectedLabel = v2rayProtocol.displayName,
-                            options = V2rayProtocolOption.entries.map { it.displayName to it },
-                            onSelect = {
-                                v2rayProtocol = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_PROTOCOL, it.protocolKey)
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        AtNetDropdownField(
-                            label = "V2ray Network",
-                            selectedLabel = v2rayNetwork.displayName,
-                            options = V2rayNetworkType.entries.map { it.displayName to it },
-                            onSelect = {
-                                v2rayNetwork = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_NETWORK, it.displayName)
-                            },
-                            modifier = Modifier.weight(1.2f),
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = v2rayUuid,
-                        onValueChange = {
-                            v2rayUuid = it
-                            saveDraft(FormDraftPrefs.TWK_V2RAY_UUID, it)
-                        },
-                        label = {
-                            Text(
-                                if (v2rayProtocol == V2rayProtocolOption.TROJAN) "Trojan Password" else "UUID",
+                        Text("V2Ray / Xray Configuration", color = DarkInkSecondary, fontSize = 13.sp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable {
+                                    v2rayUseUri = !v2rayUseUri
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_USE_URI, v2rayUseUri.toString())
+                                },
+                        ) {
+                            Checkbox(
+                                checked = v2rayUseUri,
+                                onCheckedChange = {
+                                    v2rayUseUri = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_USE_URI, it.toString())
+                                },
                             )
-                        },
-                        colors = darkOutlinedTextFieldColors(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = v2rayAddress,
-                            onValueChange = {
-                                v2rayAddress = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_ADDRESS, it)
-                            },
-                            label = { Text("Address") },
-                            placeholder = { Text("e.g. server1~server2") },
-                            colors = darkOutlinedTextFieldColors(),
-                            singleLine = true,
-                            modifier = Modifier.weight(1.7f),
-                        )
-                        OutlinedTextField(
-                            value = v2rayPort,
-                            onValueChange = {
-                                v2rayPort = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_PORT, it)
-                            },
-                            label = { Text("Port") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = darkOutlinedTextFieldColors(),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
+                            Text("uri", fontSize = 14.sp)
+                        }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (v2rayUseUri) {
                         OutlinedTextField(
-                            value = v2rayHost,
+                            value = v2rayUri,
                             onValueChange = {
-                                v2rayHost = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_HOST, it)
+                                v2rayUri = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_URI, it)
                             },
-                            label = { Text("Host") },
+                            label = { Text("V2ray URI (vmess://, vless://, trojan://)") },
                             colors = darkOutlinedTextFieldColors(),
-                            singleLine = true,
-                            modifier = Modifier.weight(1.3f),
-                        )
-                        OutlinedTextField(
-                            value = v2rayPath,
-                            onValueChange = {
-                                v2rayPath = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_PATH, it)
+                            minLines = 3,
+                            maxLines = 5,
+                            trailingIcon = {
+                                IconButton(onClick = {
+                                    val pasted = clipboard.getText()?.text.orEmpty()
+                                    if (pasted.isNotBlank()) {
+                                        v2rayUri = pasted
+                                        saveDraft(FormDraftPrefs.TWK_V2RAY_URI, pasted)
+                                    }
+                                }) {
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste URI")
+                                }
                             },
-                            label = { Text("Path / Service") },
-                            colors = darkOutlinedTextFieldColors(),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                         )
-                    }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AtNetDropdownField(
+                                label = "V2ray Protocol",
+                                selectedLabel = v2rayProtocol.displayName,
+                                options = V2rayProtocolOption.entries.map { it.displayName to it },
+                                onSelect = {
+                                    v2rayProtocol = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_PROTOCOL, it.protocolKey)
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AtNetDropdownField(
+                                label = "V2ray Network",
+                                selectedLabel = v2rayNetwork.displayName,
+                                options = V2rayNetworkType.entries.map { it.displayName to it },
+                                onSelect = {
+                                    v2rayNetwork = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_NETWORK, it.displayName)
+                                },
+                                modifier = Modifier.weight(1.2f),
+                            )
+                        }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clickable {
-                                v2rayTlsEnabled = !v2rayTlsEnabled
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_TLS_ENABLED, v2rayTlsEnabled.toString())
-                            },
-                    ) {
-                        Checkbox(
-                            checked = v2rayTlsEnabled,
-                            onCheckedChange = {
-                                v2rayTlsEnabled = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_TLS_ENABLED, it.toString())
-                            },
-                        )
-                        Text("SNI/TLS", fontSize = 13.sp)
-                    }
-
-                    if (v2rayTlsEnabled) {
                         OutlinedTextField(
-                            value = v2raySni,
+                            value = v2rayUuid,
                             onValueChange = {
-                                v2raySni = it
-                                saveDraft(FormDraftPrefs.TWK_V2RAY_SNI, it)
+                                v2rayUuid = it
+                                saveDraft(FormDraftPrefs.TWK_V2RAY_UUID, it)
                             },
-                            label = { Text("SNI") },
+                            label = {
+                                Text(
+                                    if (v2rayProtocol == V2rayProtocolOption.TROJAN) "Trojan Password" else "UUID",
+                                )
+                            },
                             colors = darkOutlinedTextFieldColors(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = v2rayAddress,
+                                onValueChange = {
+                                    v2rayAddress = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_ADDRESS, it)
+                                },
+                                label = { Text("Address") },
+                                placeholder = { Text("e.g. server1~server2") },
+                                colors = darkOutlinedTextFieldColors(),
+                                singleLine = true,
+                                modifier = Modifier.weight(1.7f),
+                            )
+                            OutlinedTextField(
+                                value = v2rayPort,
+                                onValueChange = {
+                                    v2rayPort = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_PORT, it)
+                                },
+                                label = { Text("Port") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                colors = darkOutlinedTextFieldColors(),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = v2rayHost,
+                                onValueChange = {
+                                    v2rayHost = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_HOST, it)
+                                },
+                                label = { Text("Host") },
+                                colors = darkOutlinedTextFieldColors(),
+                                singleLine = true,
+                                modifier = Modifier.weight(1.3f),
+                            )
+                            OutlinedTextField(
+                                value = v2rayPath,
+                                onValueChange = {
+                                    v2rayPath = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_PATH, it)
+                                },
+                                label = { Text("Path / Service") },
+                                colors = darkOutlinedTextFieldColors(),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable {
+                                    v2rayTlsEnabled = !v2rayTlsEnabled
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_TLS_ENABLED, v2rayTlsEnabled.toString())
+                                },
+                        ) {
+                            Checkbox(
+                                checked = v2rayTlsEnabled,
+                                onCheckedChange = {
+                                    v2rayTlsEnabled = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_TLS_ENABLED, it.toString())
+                                },
+                            )
+                            Text("SNI/TLS", fontSize = 13.sp)
+                        }
+
+                        if (v2rayTlsEnabled) {
+                            OutlinedTextField(
+                                value = v2raySni,
+                                onValueChange = {
+                                    v2raySni = it
+                                    saveDraft(FormDraftPrefs.TWK_V2RAY_SNI, it)
+                                },
+                                label = { Text("SNI") },
+                                colors = darkOutlinedTextFieldColors(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
 
@@ -2024,24 +2148,28 @@ fun TweakSetupForm(
                     TweakProtocolCategory.V2RAY -> ProtocolType.V2RAY
                 }
                 val resolvedProtocols = listOf(resolvedTargetProtocol)
-                val hasPayload = effectiveTunnelType in setOf(
+                val isV2rayCategory = protocolCategory == TweakProtocolCategory.V2RAY
+                val isV2rayProxyPayload = isV2rayCategory && v2rayType == V2rayTypeOption.V2RAY_PROXY_PAYLOAD
+                val hasPayload = isV2rayProxyPayload || (effectiveTunnelType in setOf(
                     TunnelType.HTTP_WS_PROXY,
                     TunnelType.SSL_PAYLOAD,
                     TunnelType.SSL_PAYLOAD_WS,
-                ) && (protocolCategory == TweakProtocolCategory.OPENVPN || protocolCategory == TweakProtocolCategory.SSH)
-                val hasProxy = (effectiveTunnelType == TunnelType.HTTP_WS_PROXY ||
+                ) && (protocolCategory == TweakProtocolCategory.OPENVPN || protocolCategory == TweakProtocolCategory.SSH))
+                val hasProxy = isV2rayProxyPayload || ((effectiveTunnelType == TunnelType.HTTP_WS_PROXY ||
                     effectiveTunnelType == TunnelType.SSL_PAYLOAD_WS) &&
-                    (protocolCategory == TweakProtocolCategory.OPENVPN || protocolCategory == TweakProtocolCategory.SSH)
-                val finalSni = when (protocolCategory) {
-                    TweakProtocolCategory.V2RAY -> if (v2rayTlsEnabled) v2raySni.trim() else ""
-                    TweakProtocolCategory.UDP -> ""
+                    (protocolCategory == TweakProtocolCategory.OPENVPN || protocolCategory == TweakProtocolCategory.SSH))
+                val finalSni = when {
+                    isV2rayProxyPayload -> v2raySni.trim()
+                    isV2rayCategory -> if (v2rayTlsEnabled) v2raySni.trim() else ""
+                    protocolCategory == TweakProtocolCategory.UDP -> ""
                     else -> sniHost.trim()
                 }
-                val finalWsHost = if (protocolCategory == TweakProtocolCategory.V2RAY) v2rayHost.trim() else ""
-                val defaultName = when (protocolCategory) {
-                    TweakProtocolCategory.UDP -> "UDP Hysteria Preset"
-                    TweakProtocolCategory.SLOW_DNS -> "Slow DNS Preset"
-                    TweakProtocolCategory.V2RAY -> "V2Ray ${v2rayProtocol.displayName}"
+                val finalWsHost = if (isV2rayCategory && !isV2rayProxyPayload) v2rayHost.trim() else ""
+                val defaultName = when {
+                    protocolCategory == TweakProtocolCategory.UDP -> "UDP Hysteria Preset"
+                    protocolCategory == TweakProtocolCategory.SLOW_DNS -> "Slow DNS Preset"
+                    isV2rayProxyPayload -> "V2Ray Proxy Payload"
+                    isV2rayCategory -> "V2Ray ${v2rayProtocol.displayName}"
                     else -> "${protocolCategory.displayName} • ${effectiveTunnelType.displayName}"
                 }
                 val resolvedName = tweakName.trim().ifBlank { defaultName }
@@ -2057,21 +2185,22 @@ fun TweakSetupForm(
                         tweakInfo = tweakInfo.trim(),
                         tunnelType = effectiveTunnelType.displayName,
                         serverNeed = serverNeed.displayName,
-                        useDefaultProxy = hasProxy && useDefaultProxy,
+                        useDefaultProxy = hasProxy && !isV2rayProxyPayload && useDefaultProxy,
                         targetProtocol = resolvedTargetProtocol,
                         supportedProtocols = resolvedProtocols,
                         isCustom = true,
                         setupMode = resolvedSetupMode,
                         autoReplaceHeader = !hasPayload || autoReplaceHeader,
                         customPayload = if (hasPayload) payload else "",
-                        remoteProxyHost = if (hasProxy && !useDefaultProxy) customProxy.trim() else "",
+                        remoteProxyHost = if (hasProxy && (isV2rayProxyPayload || !useDefaultProxy)) customProxy.trim() else "",
                         remoteProxyPort = if (hasProxy) (proxyPort.toIntOrNull() ?: 80) else 0,
                         sniHost = finalSni,
-                        tlsVersion = if (protocolCategory == TweakProtocolCategory.V2RAY) "" else tlsVersion.displayName,
-                        wsPath = if (protocolCategory == TweakProtocolCategory.V2RAY) v2rayPath.trim().ifBlank { "/" } else "/",
+                        tlsVersion = if (isV2rayCategory) "" else tlsVersion.displayName,
+                        wsPath = if (isV2rayCategory && !isV2rayProxyPayload) v2rayPath.trim().ifBlank { "/" } else "/",
                         wsHost = finalWsHost,
-                        v2rayUseUri = protocolCategory == TweakProtocolCategory.V2RAY && v2rayUseUri,
-                        v2rayUri = if (protocolCategory == TweakProtocolCategory.V2RAY && v2rayUseUri) v2rayUri.trim() else "",
+                        v2rayType = if (isV2rayCategory) v2rayType.displayName else V2rayTypeOption.V2RAY_URL.displayName,
+                        v2rayUseUri = isV2rayCategory && (isV2rayProxyPayload || v2rayUseUri),
+                        v2rayUri = if (isV2rayCategory && (isV2rayProxyPayload || v2rayUseUri)) v2rayUri.trim() else "",
                         v2rayProtocol = v2rayProtocol.protocolKey,
                         v2rayUuid = v2rayUuid.trim(),
                         v2rayNetwork = v2rayNetwork.displayName,

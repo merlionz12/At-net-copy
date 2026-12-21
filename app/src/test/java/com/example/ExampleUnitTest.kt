@@ -1662,6 +1662,7 @@ class ExampleUnitTest {
             com.example.data.repository.FormDraftPrefs.TWK_V2RAY_PROTOCOL to "trojan",
             com.example.data.repository.FormDraftPrefs.TWK_V2RAY_NETWORK to "gRPC",
             com.example.data.repository.FormDraftPrefs.TWK_V2RAY_UUID to "uuid-123",
+            com.example.data.repository.FormDraftPrefs.TWK_V2RAY_TYPE to "V2ray + Proxy Payload",
             com.example.data.repository.FormDraftPrefs.TWK_V2RAY_ADDRESS to "edge.example.com",
             com.example.data.repository.FormDraftPrefs.TWK_V2RAY_PORT to "8443",
             com.example.data.repository.FormDraftPrefs.TWK_V2RAY_HOST to "ws.example.com",
@@ -1686,6 +1687,7 @@ class ExampleUnitTest {
             udpUpMbpsText = "2",
             udpDownMbpsText = "4",
             udpRecvWindowText = "196608",
+            v2rayType = com.example.data.model.V2rayTypeOption.V2RAY_URL,
             v2rayUseUri = false,
             v2rayUri = "",
             v2rayProtocol = com.example.data.model.V2rayProtocolOption.VLESS,
@@ -1701,6 +1703,7 @@ class ExampleUnitTest {
         )
         val mergedTweak = com.example.ui.components.applyTweakDraftToInitialFields(baseTweak, tweakDraft)
         assertEquals("V2RAY", com.example.ui.components.resolveTweakDraftProtocolName(tweakDraft))
+        assertEquals(com.example.data.model.V2rayTypeOption.V2RAY_PROXY_PAYLOAD, mergedTweak.v2rayType)
         assertEquals("My Payload", mergedTweak.tweakName)
         assertEquals("Fast CDN", mergedTweak.tweakInfo)
         assertEquals(com.example.data.model.TunnelType.SSL_PAYLOAD_WS, mergedTweak.tunnelType)
@@ -1894,5 +1897,90 @@ class ExampleUnitTest {
         assertTrue(pdnsdConf.contains("ip = 1.1.1.1;"))
         assertTrue(pdnsdConf.contains("ip = 8.8.8.8;"))
         assertTrue(pdnsdConf.contains("pid_file = \"/data/user/0/app/files/pdnsd.pid\";"))
+    }
+
+    @Test
+    fun locateRealBinary_checksPresenceWithoutElfValidation() {
+        val tempDir = createTempDirectory("real_bin_test").toFile()
+        try {
+            val missing = File(tempDir, "libtun2socks.so")
+            val missingRes = NativeBinaryLocator.locateRealBinary(missing, requiresExecutable = true)
+            assertFalse(missingRes.isValid)
+            assertTrue(missingRes.detail.contains("Missing"))
+
+            // Even non-ELF placeholder bytes pass presence-only check so real .so files are never blocked by validation
+            val present = File(tempDir, "libpdnsd.so")
+            present.writeBytes(ByteArray(32) { 0x55 })
+            val presentRes = NativeBinaryLocator.locateRealBinary(present, requiresExecutable = true)
+            assertTrue(presentRes.isValid)
+            assertTrue(presentRes.detail.contains("Present"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v2rayProxyPayload_modelsPersistenceParsingAndMaskedLogsWork() {
+        assertEquals(
+            com.example.data.model.V2rayTypeOption.V2RAY_URL,
+            com.example.data.model.V2rayTypeOption.fromString(null),
+        )
+        assertEquals(
+            com.example.data.model.V2rayTypeOption.V2RAY_PROXY_PAYLOAD,
+            com.example.data.model.V2rayTypeOption.fromString("V2ray + Proxy Payload"),
+        )
+        assertEquals(
+            "203.0.113.10" to 8443,
+            com.example.data.converter.V2RayJsonConverter.parseHostAndOptionalPort("203.0.113.10:8443", 443),
+        )
+        assertEquals(
+            "203.0.113.10" to 443,
+            com.example.data.converter.V2RayJsonConverter.parseHostAndOptionalPort("203.0.113.10", 443),
+        )
+        assertEquals(
+            "2001:db8::1" to 443,
+            com.example.data.converter.V2RayJsonConverter.parseHostAndOptionalPort("[2001:db8::1]:443", 80),
+        )
+
+        val tweak = TweakProfile(
+            id = "twk_v2_pp",
+            name = "V2Ray PP",
+            networkTag = "Custom",
+            tweakInfo = "Proxy payload test",
+            tunnelType = "V2ray",
+            targetProtocol = ProtocolType.V2RAY,
+            supportedProtocols = listOf(ProtocolType.V2RAY),
+            isCustom = true,
+            setupMode = SetupMode.V2RAY_SNI_OVERRIDE,
+            customPayload = "CONNECT [host_port] HTTP/1.1[crlf]Host: [sni][crlf][crlf]",
+            remoteProxyHost = "proxy.hidden.net",
+            remoteProxyPort = 8080,
+            sniHost = "bug.hidden.net",
+            v2rayType = com.example.data.model.V2rayTypeOption.V2RAY_PROXY_PAYLOAD.displayName,
+            v2rayUseUri = true,
+            v2rayUri = "vless://11111111-2222-3333-4444-555555555555@origin.hidden.net:443?type=ws&security=tls#test",
+            v2rayAddress = "203.0.113.10",
+            tlsVersion = "",
+        )
+        assertTrue(tweak.isV2rayTweak())
+        assertTrue(tweak.isV2rayProxyPayloadMode())
+
+        val map = com.example.data.repository.ConfigRepository.tweakFieldsToMap(tweak)
+        assertEquals(com.example.data.repository.ConfigRepository.TWEAK_FIELD_KEYS.toSet(), map.keys)
+        val restored = com.example.data.repository.ConfigRepository.tweakFromFieldMap(map)
+        assertEquals(tweak.v2rayType, restored.v2rayType)
+        assertEquals(tweak.v2rayUri, restored.v2rayUri)
+        assertEquals(tweak.v2rayAddress, restored.v2rayAddress)
+        assertEquals(tweak.sniHost, restored.sniHost)
+        assertEquals(tweak.remoteProxyHost, restored.remoteProxyHost)
+        assertEquals(tweak.remoteProxyPort, restored.remoteProxyPort)
+        assertEquals(tweak.customPayload, restored.customPayload)
+
+        val maskedIp = com.example.vpn.VpnRuntimeState.maskDisplayValue("203.0.113.10", minStars = 10, maxStars = 28)
+        val maskedSni = com.example.vpn.VpnRuntimeState.maskDisplayValue("bug.hidden.net", minStars = 10, maxStars = 32)
+        val maskedPayload = com.example.vpn.VpnRuntimeState.maskDisplayValue(tweak.customPayload, minStars = 24, maxStars = 96)
+        assertTrue(maskedIp.all { it == '*' } && maskedIp.length >= 10)
+        assertTrue(maskedSni.all { it == '*' } && maskedSni.length >= 10)
+        assertTrue(maskedPayload.all { it == '*' } && maskedPayload.length >= 24)
     }
 }

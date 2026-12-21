@@ -172,6 +172,7 @@ class FormDraftPrefs(context: Context) {
         const val TWK_UDP_DOWN_MBPS = "downloadMbps"
         const val TWK_UDP_RECV_WINDOW = "recvWindowConn"
         const val TWK_BUG_DNS = "bugDns"
+        const val TWK_V2RAY_TYPE = "v2rayType"
         const val TWK_V2RAY_USE_URI = "v2rayUseUri"
         const val TWK_V2RAY_URI = "v2rayUri"
         const val TWK_V2RAY_PROTOCOL = "v2rayProtocol"
@@ -201,6 +202,7 @@ class FormDraftPrefs(context: Context) {
             TWK_UDP_DOWN_MBPS,
             TWK_UDP_RECV_WINDOW,
             TWK_BUG_DNS,
+            TWK_V2RAY_TYPE,
             TWK_V2RAY_USE_URI,
             TWK_V2RAY_URI,
             TWK_V2RAY_PROTOCOL,

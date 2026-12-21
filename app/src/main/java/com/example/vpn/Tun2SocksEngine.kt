@@ -57,7 +57,7 @@ class Tun2SocksEngine(
         stopping.set(false)
 
         val tun2SocksBin = NativeBinaryLocator.findTun2SocksBinary(context) ?: run {
-            onLog(LogLevel.WARN, "libtun2socks.so missing or invalid; falling back", LogStyle.WARNING)
+            onLog(LogLevel.WARN, "libtun2socks.so missing in nativeLibraryDir; falling back", LogStyle.WARNING)
             return false
         }
         if (!NativeBinaryLocator.isSystemBridgeReady(context)) {
@@ -76,7 +76,7 @@ class Tun2SocksEngine(
             if (pdnsdBin != null) {
                 pdnsdActive = startPdnsd(pdnsdBin, primaryDns, secondaryDns)
             } else {
-                onLog(LogLevel.WARN, "libpdnsd.so missing/invalid; starting tun2socks without pdnsd", LogStyle.WARNING)
+                onLog(LogLevel.WARN, "libpdnsd.so missing in nativeLibraryDir; starting tun2socks without pdnsd", LogStyle.WARNING)
             }
         }
 

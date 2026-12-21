@@ -24,10 +24,9 @@ object NativeBinaryLocator {
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val supportedAbis = Build.SUPPORTED_ABIS.toList()
 
-        val hevInfo = validateElfBinary(
+        val hevInfo = locateRealBinary(
             file = File(nativeDir, LIB_HEV_TUNNEL),
             requiresExecutable = false,
-            supportedAbis = supportedAbis,
             extraCheck = {
                 if (TProxyService.isLibraryLoaded) {
                     true to "JNI loaded"
@@ -37,38 +36,34 @@ object NativeBinaryLocator {
             },
         )
 
-        val dnsttInfo = validateElfBinary(
+        val dnsttInfo = locateRealBinary(
             file = File(nativeDir, LIB_DNSTT),
             requiresExecutable = true,
-            supportedAbis = supportedAbis,
         )
 
-        val hysteriaInfo = validateElfBinary(
+        val hysteriaInfo = locateRealBinary(
             file = File(nativeDir, LIB_HYSTERIA),
             requiresExecutable = true,
-            supportedAbis = supportedAbis,
         )
 
-        val openvpnSharedInfo = validateElfBinary(
+        val openvpnSharedInfo = locateRealBinary(
             file = File(nativeDir, LIB_OPENVPN),
             requiresExecutable = false,
-            supportedAbis = supportedAbis,
         )
 
-        val ovpnExecInfo = validateElfBinary(
+        val ovpnExecInfo = locateRealBinary(
             file = File(nativeDir, LIB_OVPN_EXEC),
             requiresExecutable = true,
-            supportedAbis = supportedAbis,
             extraCheck = {
                 if (openvpnSharedInfo.isValid) {
-                    true to "libopenvpn.so linked"
+                    true to "libopenvpn.so present"
                 } else {
-                    false to "Missing/invalid libopenvpn.so"
+                    false to "Missing libopenvpn.so"
                 }
             },
         )
 
-        val (xrayValid, xrayVersion, xrayDetail, xraySize) = validateXrayAar(
+        val (xrayValid, xrayVersion, xrayDetail, xraySize) = locateXrayAar(
             context = context,
             nativeDir = nativeDir,
             supportedAbis = supportedAbis,
@@ -81,22 +76,19 @@ object NativeBinaryLocator {
             detail = xrayDetail,
         )
 
-        val tun2SocksInfo = validateElfBinary(
+        val tun2SocksInfo = locateRealBinary(
             file = File(nativeDir, LIB_TUN2SOCKS),
             requiresExecutable = true,
-            supportedAbis = supportedAbis,
         )
 
-        val pdnsdInfo = validateElfBinary(
+        val pdnsdInfo = locateRealBinary(
             file = File(nativeDir, LIB_PDNSD),
             requiresExecutable = true,
-            supportedAbis = supportedAbis,
         )
 
-        val systemBridgeInfo = validateElfBinary(
+        val systemBridgeInfo = locateRealBinary(
             file = File(nativeDir, LIB_SYSTEM),
             requiresExecutable = false,
-            supportedAbis = supportedAbis,
             extraCheck = {
                 if (net.typeblog.socks.System.isLoaded) {
                     true to "JNI sendfd loaded"
@@ -129,6 +121,46 @@ object NativeBinaryLocator {
             hasHysteria2 = hysteriaInfo.isValid,
             xrayCoreVersion = xrayVersion,
             validations = validations,
+        )
+    }
+
+    /**
+     * Lightweight runtime check that verifies only whether the real .so file exists
+     * (with best-effort chmod +x when invoked via ProcessBuilder) without running
+     * ELF header, ABI, or page-alignment validation that could block real binaries.
+     */
+    fun locateRealBinary(
+        file: File,
+        requiresExecutable: Boolean,
+        extraCheck: (() -> Pair<Boolean, String>)? = null,
+    ): BinaryValidationInfo {
+        if (!file.exists()) {
+            return BinaryValidationInfo(
+                name = file.name,
+                isValid = false,
+                detail = "Missing in ${file.parent}",
+            )
+        }
+        if (requiresExecutable && !file.canExecute()) {
+            runCatching { file.setExecutable(true, false) }
+        }
+        val extra = extraCheck?.invoke()
+        val size = runCatching { file.length() }.getOrDefault(0L)
+        if (extra != null && !extra.first) {
+            return BinaryValidationInfo(
+                name = file.name,
+                isValid = false,
+                sizeBytes = size,
+                detail = extra.second,
+            )
+        }
+        val kb = size / 1024L
+        val suffix = extra?.second?.let { " • $it" }.orEmpty()
+        return BinaryValidationInfo(
+            name = file.name,
+            isValid = true,
+            sizeBytes = size,
+            detail = "Present (${kb} KB)$suffix",
         )
     }
 
@@ -346,7 +378,7 @@ object NativeBinaryLocator {
         val sizeBytes: Long,
     )
 
-    private fun validateXrayAar(
+    private fun locateXrayAar(
         context: Context,
         nativeDir: File,
         supportedAbis: List<String>,
@@ -372,19 +404,11 @@ object NativeBinaryLocator {
             val goJniSize: Long
 
             if (candidateFile != null) {
-                val info = validateElfBinary(
-                    file = candidateFile,
-                    requiresExecutable = false,
-                    supportedAbis = supportedAbis,
-                )
-                if (!info.isValid) {
-                    return XrayValidationResult(false, "", "libgojni.so invalid: ${info.detail}", info.sizeBytes)
-                }
-                goJniArch = info.detectedArch
-                goJniDetail = info.detail
-                goJniSize = info.sizeBytes
+                goJniArch = supportedAbis.firstOrNull().orEmpty()
+                goJniSize = runCatching { candidateFile.length() }.getOrDefault(0L)
+                goJniDetail = "Present (${goJniSize / 1024L} KB)"
             } else {
-                // Verify libgojni.so inside base APK or split APKs when native libraries are loaded directly from APK
+                // Verify libgojni.so entry exists inside base APK or split APKs
                 val apkPaths = buildList {
                     context.applicationInfo.sourceDir?.let(::add)
                     context.applicationInfo.splitSourceDirs?.forEach(::add)
@@ -398,18 +422,9 @@ object NativeBinaryLocator {
                         ZipFile(apkFile).use { zip ->
                             for (abi in supportedAbis) {
                                 val entry = zip.getEntry("lib/$abi/libgojni.so") ?: continue
-                                val header = zip.getInputStream(entry).use { inp ->
-                                    ByteArray(4).also { buf -> inp.read(buf) }
-                                }
-                                if (header[0] == 0x7F.toByte() &&
-                                    header[1] == 'E'.code.toByte() &&
-                                    header[2] == 'L'.code.toByte() &&
-                                    header[3] == 'F'.code.toByte()
-                                ) {
-                                    foundSize = entry.size.coerceAtLeast(0L)
-                                    foundArch = abi
-                                    break
-                                }
+                                foundSize = entry.size.coerceAtLeast(0L)
+                                foundArch = abi
+                                break
                             }
                         }
                     }
@@ -422,7 +437,7 @@ object NativeBinaryLocator {
                 }
                 goJniArch = foundArch
                 goJniSize = foundSize
-                goJniDetail = "ELF OK ($foundArch, ${foundSize / 1024L} KB • APK)"
+                goJniDetail = "Present ($foundArch, ${foundSize / 1024L} KB • APK)"
             }
 
             val geoAssets = runCatching { context.assets.list("")?.toSet().orEmpty() }.getOrDefault(emptySet())
@@ -444,55 +459,37 @@ object NativeBinaryLocator {
 
     fun resolveValidatedExecutable(context: Context, libraryFileName: String): BinaryValidationInfo {
         val file = File(context.applicationInfo.nativeLibraryDir, libraryFileName)
-        return validateElfBinary(file = file, requiresExecutable = true)
+        return locateRealBinary(file = file, requiresExecutable = true)
     }
 
-    fun findTun2SocksBinary(context: Context): File? {
-        val info = resolveValidatedExecutable(context, LIB_TUN2SOCKS)
-        return if (info.isValid) File(context.applicationInfo.nativeLibraryDir, LIB_TUN2SOCKS) else null
+    private fun resolveRealExecutableFile(context: Context, libraryFileName: String): File? {
+        val file = File(context.applicationInfo.nativeLibraryDir, libraryFileName)
+        if (!file.exists()) return null
+        if (!file.canExecute()) {
+            runCatching { file.setExecutable(true, false) }
+        }
+        return file
     }
 
-    fun findPdnsdBinary(context: Context): File? {
-        val info = resolveValidatedExecutable(context, LIB_PDNSD)
-        return if (info.isValid) File(context.applicationInfo.nativeLibraryDir, LIB_PDNSD) else null
-    }
+    fun findTun2SocksBinary(context: Context): File? =
+        resolveRealExecutableFile(context, LIB_TUN2SOCKS)
 
-    fun isSystemBridgeReady(context: Context): Boolean {
-        val info = validateElfBinary(
-            file = File(context.applicationInfo.nativeLibraryDir, LIB_SYSTEM),
-            requiresExecutable = false,
-            extraCheck = {
-                if (net.typeblog.socks.System.isLoaded) {
-                    true to "JNI loaded"
-                } else {
-                    false to "JNI load error: ${net.typeblog.socks.System.loadError}"
-                }
-            },
-        )
-        return info.isValid
-    }
+    fun findPdnsdBinary(context: Context): File? =
+        resolveRealExecutableFile(context, LIB_PDNSD)
 
-    fun findDnsttBinary(context: Context): File? {
-        val info = resolveValidatedExecutable(context, LIB_DNSTT)
-        return if (info.isValid) File(context.applicationInfo.nativeLibraryDir, LIB_DNSTT) else null
-    }
+    fun isSystemBridgeReady(context: Context): Boolean =
+        net.typeblog.socks.System.isLoaded
 
-    fun findHysteriaBinary(context: Context): File? {
-        val info = resolveValidatedExecutable(context, LIB_HYSTERIA)
-        return if (info.isValid) File(context.applicationInfo.nativeLibraryDir, LIB_HYSTERIA) else null
-    }
+    fun findDnsttBinary(context: Context): File? =
+        resolveRealExecutableFile(context, LIB_DNSTT)
+
+    fun findHysteriaBinary(context: Context): File? =
+        resolveRealExecutableFile(context, LIB_HYSTERIA)
 
     fun findOpenVpnBinary(context: Context): File? {
-        val execInfo = resolveValidatedExecutable(context, LIB_OVPN_EXEC)
-        val libInfo = validateElfBinary(
-            file = File(context.applicationInfo.nativeLibraryDir, LIB_OPENVPN),
-            requiresExecutable = false,
-        )
-        return if (execInfo.isValid && libInfo.isValid) {
-            File(context.applicationInfo.nativeLibraryDir, LIB_OVPN_EXEC)
-        } else {
-            null
-        }
+        val execFile = resolveRealExecutableFile(context, LIB_OVPN_EXEC) ?: return null
+        val libFile = File(context.applicationInfo.nativeLibraryDir, LIB_OPENVPN)
+        return if (libFile.exists()) execFile else null
     }
 }
 

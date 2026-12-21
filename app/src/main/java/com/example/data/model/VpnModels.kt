@@ -93,6 +93,22 @@ enum class V2rayProtocolOption(val displayName: String, val protocolKey: String)
     }
 }
 
+enum class V2rayTypeOption(val displayName: String) {
+    V2RAY_URL("V2ray URL"),
+    V2RAY_PROXY_PAYLOAD("V2ray + Proxy Payload"),
+    ;
+
+    companion object {
+        fun fromString(value: String?): V2rayTypeOption {
+            val clean = value?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.name.equals(clean, ignoreCase = true) ||
+                    it.displayName.equals(clean, ignoreCase = true)
+            } ?: V2RAY_URL
+        }
+    }
+}
+
 data class ServerProfile(
     val id: String,
     val name: String,
@@ -226,6 +242,7 @@ data class TweakProfile(
     val wsPath: String = "/",
     val wsHost: String = "",
     // V2ray & Slow DNS tweak parameters
+    val v2rayType: String = V2rayTypeOption.V2RAY_URL.displayName,
     val v2rayUseUri: Boolean = false,
     val v2rayUri: String = "",
     val v2rayProtocol: String = V2rayProtocolOption.VLESS.protocolKey,
@@ -245,6 +262,9 @@ data class TweakProfile(
             targetProtocol == ProtocolType.V2RAY ||
             tunnelType.equals(TunnelType.V2RAY.displayName, ignoreCase = true) ||
             (supportedProtocols.size == 1 && supportedProtocols.first() == ProtocolType.V2RAY)
+
+    fun isV2rayProxyPayloadMode(): Boolean =
+        isV2rayTweak() && V2rayTypeOption.fromString(v2rayType) == V2rayTypeOption.V2RAY_PROXY_PAYLOAD
 
     fun isSslMode(): Boolean =
         setupMode == SetupMode.SSL_SNI ||

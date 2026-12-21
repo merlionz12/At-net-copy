@@ -9,6 +9,7 @@ import com.example.data.model.TunnelType
 import com.example.data.model.TweakProfile
 import com.example.data.model.V2rayNetworkType
 import com.example.data.model.V2rayProtocolOption
+import com.example.data.model.V2rayTypeOption
 import com.example.data.repository.FormDraftPrefs
 
 internal val ADD_SERVER_PROTOCOL_PILLS: List<Pair<ProtocolType, String>> = listOf(
@@ -94,6 +95,10 @@ internal fun applyTweakDraftToInitialFields(
         ?.takeIf { it.isNotBlank() }
         ?.let { TlsVersionOption.fromString(it) }
         ?: base.tlsVersion
+    val v2rayType = draft[FormDraftPrefs.TWK_V2RAY_TYPE]
+        ?.takeIf { it.isNotBlank() }
+        ?.let { V2rayTypeOption.fromString(it) }
+        ?: base.v2rayType
     val v2rayProtocol = draft[FormDraftPrefs.TWK_V2RAY_PROTOCOL]
         ?.takeIf { it.isNotBlank() }
         ?.let { V2rayProtocolOption.fromString(it) }
@@ -120,6 +125,7 @@ internal fun applyTweakDraftToInitialFields(
         udpDownMbpsText = pick(FormDraftPrefs.TWK_UDP_DOWN_MBPS, base.udpDownMbpsText),
         udpRecvWindowText = pick(FormDraftPrefs.TWK_UDP_RECV_WINDOW, base.udpRecvWindowText),
         bugDns = pick(FormDraftPrefs.TWK_BUG_DNS, base.bugDns),
+        v2rayType = v2rayType,
         v2rayUseUri = pickBool(FormDraftPrefs.TWK_V2RAY_USE_URI, base.v2rayUseUri),
         v2rayUri = pick(FormDraftPrefs.TWK_V2RAY_URI, base.v2rayUri),
         v2rayProtocol = v2rayProtocol,

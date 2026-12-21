@@ -246,6 +246,12 @@ object VpnRuntimeState {
         return out
     }
 
+    fun maskDisplayValue(raw: String, minStars: Int = 8, maxStars: Int = 48): String {
+        val len = raw.trim().length
+        if (len <= 0) return ""
+        return "*".repeat(len.coerceIn(minStars, maxStars))
+    }
+
     fun updateTelemetry(transform: (VpnTelemetryState) -> VpnTelemetryState) {
         _telemetry.update(transform)
     }

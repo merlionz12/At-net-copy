@@ -165,17 +165,26 @@ object V2RayJsonConverter {
 
         val isV2rayTweak = tweak.tunnelType.equals("V2ray", ignoreCase = true) ||
             tweak.setupMode == SetupMode.V2RAY_SNI_OVERRIDE
+        val isV2rayProxyPayload = tweak.isV2rayProxyPayloadMode()
 
-        // Apply Address & Port overrides when non-URI V2ray tweak specifies them
-        if (isV2rayTweak && !tweak.v2rayUseUri) {
-            val targetAddress = resolveHostPlaceholder(tweak.v2rayAddress)
-            val targetPort = tweak.v2rayPort
+        // Apply Address & Port overrides for manual V2Ray tweaks OR V2ray + Proxy Payload Server IP
+        if (isV2rayTweak && (!tweak.v2rayUseUri || isV2rayProxyPayload)) {
+            val rawAddress = resolveHostPlaceholder(tweak.v2rayAddress)
             val settings = proxyOutbound.optJSONObject("settings")
             val vnextFirst = settings?.optJSONArray("vnext")?.optJSONObject(0)
             val serverFirst = settings?.optJSONArray("servers")?.optJSONObject(0)
-            if (targetAddress.isNotEmpty()) {
-                vnextFirst?.put("address", targetAddress)
-                serverFirst?.put("address", targetAddress)
+            val currentPort = vnextFirst?.optInt("port", 0)?.takeIf { it > 0 }
+                ?: serverFirst?.optInt("port", 0)?.takeIf { it > 0 }
+                ?: 443
+            val (parsedAddr, parsedPort) = parseHostAndOptionalPort(rawAddress, currentPort)
+            val targetPort = if (isV2rayProxyPayload) {
+                parsedPort
+            } else {
+                if (rawAddress.contains(":")) parsedPort else tweak.v2rayPort.takeIf { it > 0 } ?: currentPort
+            }
+            if (parsedAddr.isNotEmpty()) {
+                vnextFirst?.put("address", parsedAddr)
+                serverFirst?.put("address", parsedAddr)
             }
             if (targetPort > 0) {
                 vnextFirst?.put("port", targetPort)
@@ -187,7 +196,7 @@ object V2RayJsonConverter {
         val overrideWsHost = resolveHostPlaceholder(tweak.wsHost).ifEmpty { overrideSni }
         val overrideWsPath = tweak.wsPath.trim()
 
-        if (isV2rayTweak && !tweak.v2rayUseUri) {
+        if (isV2rayTweak && !tweak.v2rayUseUri && !isV2rayProxyPayload) {
             val mappedNet = V2rayNetworkType.entries
                 .firstOrNull { it.displayName.equals(tweak.v2rayNetwork, ignoreCase = true) }
                 ?.xrayNetwork
@@ -206,10 +215,11 @@ object V2RayJsonConverter {
             tweak.setupMode == SetupMode.V2RAY_SNI_OVERRIDE ||
                 tweak.setupMode == SetupMode.SSL_SNI ||
                 tweak.setupMode == SetupMode.SSL_PAYLOAD ||
-                tweak.setupMode == SetupMode.HTTP_PAYLOAD
+                tweak.setupMode == SetupMode.HTTP_PAYLOAD ||
+                isV2rayProxyPayload
             )
 
-        if (shouldApplySni && (!isV2rayTweak || tweak.v2rayTlsEnabled)) {
+        if (shouldApplySni && (!isV2rayTweak || isV2rayProxyPayload || tweak.v2rayTlsEnabled)) {
             val security = streamSettings.optString("security")
             when {
                 security.equals("reality", ignoreCase = true) -> {
@@ -223,7 +233,7 @@ object V2RayJsonConverter {
                         streamSettings.put("tlsSettings", it)
                     }
                     tls.put("serverName", overrideSni)
-                    if (tweak.tlsVersion.isNotBlank()) {
+                    if (!isV2rayTweak && tweak.tlsVersion.isNotBlank()) {
                         tls.put("minVersion", resolvedTlsVer.xrayVersion)
                         tls.put("maxVersion", resolvedTlsVer.xrayVersion)
                     }
@@ -233,16 +243,16 @@ object V2RayJsonConverter {
                     val tls = streamSettings.optJSONObject("tlsSettings") ?: JSONObject()
                     tls.put("serverName", overrideSni)
                     tls.put("allowInsecure", false)
-                    if (tweak.tlsVersion.isNotBlank()) {
+                    if (!isV2rayTweak && tweak.tlsVersion.isNotBlank()) {
                         tls.put("minVersion", resolvedTlsVer.xrayVersion)
                         tls.put("maxVersion", resolvedTlsVer.xrayVersion)
                     }
                     streamSettings.put("tlsSettings", tls)
                 }
             }
-        } else if (streamSettings.optString("security").equals("tls", ignoreCase = true) &&
-            tweak.tlsVersion.isNotBlank() &&
-            (!isV2rayTweak || tweak.v2rayTlsEnabled)
+        } else if (!isV2rayTweak &&
+            streamSettings.optString("security").equals("tls", ignoreCase = true) &&
+            tweak.tlsVersion.isNotBlank()
         ) {
             val tls = streamSettings.optJSONObject("tlsSettings") ?: JSONObject().also {
                 streamSettings.put("tlsSettings", it)
@@ -337,6 +347,64 @@ object V2RayJsonConverter {
             }
         }
 
+        return root.toString(2)
+    }
+
+    fun parseHostAndOptionalPort(raw: String, fallbackPort: Int): Pair<String, Int> {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return "" to fallbackPort
+        if (clean.startsWith("[")) {
+            val close = clean.indexOf(']')
+            if (close > 0) {
+                val host = clean.substring(1, close).trim()
+                val rest = clean.substring(close + 1).trim()
+                val port = if (rest.startsWith(":")) {
+                    rest.substring(1).trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: fallbackPort
+                } else {
+                    fallbackPort
+                }
+                return host to port
+            }
+        }
+        return if (clean.count { it == ':' } == 1) {
+            val host = clean.substringBefore(':').trim()
+            val port = clean.substringAfter(':').trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: fallbackPort
+            host to port
+        } else {
+            clean to fallbackPort
+        }
+    }
+
+    fun extractOutboundEndpoint(json: String): Pair<String, Int> {
+        val root = JSONObject(json)
+        val outbounds = root.optJSONArray("outbounds") ?: return "" to 443
+        val proxyOutbound = (0 until outbounds.length())
+            .mapNotNull { outbounds.optJSONObject(it) }
+            .firstOrNull { it.optString("tag") == "proxy" }
+            ?: outbounds.optJSONObject(0)
+            ?: return "" to 443
+        val settings = proxyOutbound.optJSONObject("settings") ?: return "" to 443
+        val endpoint = settings.optJSONArray("vnext")?.optJSONObject(0)
+            ?: settings.optJSONArray("servers")?.optJSONObject(0)
+            ?: return "" to 443
+        val address = endpoint.optString("address", "").trim()
+        val port = endpoint.optInt("port", 443).takeIf { it in 1..65535 } ?: 443
+        return address to port
+    }
+
+    fun rewriteOutboundEndpoint(json: String, address: String, port: Int): String {
+        val root = JSONObject(json)
+        val outbounds = root.optJSONArray("outbounds") ?: return json
+        val proxyOutbound = (0 until outbounds.length())
+            .mapNotNull { outbounds.optJSONObject(it) }
+            .firstOrNull { it.optString("tag") == "proxy" }
+            ?: outbounds.optJSONObject(0)
+            ?: return json
+        val settings = proxyOutbound.optJSONObject("settings") ?: return json
+        val vnextFirst = settings.optJSONArray("vnext")?.optJSONObject(0)
+        val serverFirst = settings.optJSONArray("servers")?.optJSONObject(0)
+        vnextFirst?.put("address", address)?.put("port", port)
+        serverFirst?.put("address", address)?.put("port", port)
         return root.toString(2)
     }
 

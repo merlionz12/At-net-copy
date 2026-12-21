@@ -792,6 +792,8 @@ fun AtNetVpnDashboard(
                         title = selectedTweak?.name ?: "Select Payload / Tweak",
                         subtitle = when {
                             selectedTweak == null -> "Tap to add Custom Tweak"
+                            selectedTweak.isV2rayProxyPayloadMode() ->
+                                "V2ray • Proxy Payload"
                             selectedTweak.isV2rayTweak() -> buildString {
                                 append("V2ray • ")
                                 append(if (selectedTweak.v2rayUseUri) "URI" else selectedTweak.v2rayNetwork)
