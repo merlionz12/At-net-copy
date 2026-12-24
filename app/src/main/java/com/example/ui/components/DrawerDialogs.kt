@@ -83,6 +83,7 @@ import com.example.data.repository.V2rayRoutingMode
 import com.example.ui.IpHunterSnapshot
 import com.example.ui.theme.DarkInkPrimary
 import com.example.ui.theme.DarkInkSecondary
+import com.example.ui.theme.EmeraldBright
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MyApplicationTheme
@@ -96,6 +97,9 @@ import com.example.vpn.TetheringState
 fun UpdateNotesDialog(
     configVersion: String,
     nativeCaps: NativeCapabilities,
+    isUpdating: Boolean = false,
+    statusMessage: String = "",
+    remoteNotes: String = "",
     onSyncConfigs: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -106,7 +110,7 @@ fun UpdateNotesDialog(
             titleContentColor = DarkInkPrimary,
             textContentColor = DarkInkSecondary,
             tonalElevation = 0.dp,
-            title = { Text("Update Notes • Build 1.4") },
+            title = { Text("Server Update • Build 1.4") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -114,19 +118,41 @@ fun UpdateNotesDialog(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                    if (statusMessage.isNotBlank()) {
+                        Text(
+                            text = statusMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = EmeraldBright,
+                        )
+                    }
+                    if (remoteNotes.isNotBlank()) {
+                        Text(
+                            text = remoteNotes,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = DarkInkPrimary,
+                        )
+                    }
+                    Text("• Checks GitHub automatically for newer Server & Payload versions.")
                     Text("• Multi-protocol support: OpenVPN, SSH, DNSTT SlowDNS, UDP Hysteria, and V2Ray.")
-                    Text("• Custom HTTP/WS Payload, SSL/TLS SNI (TLSv1–TLSv1.3), and V2Ray JSON/URI setups.")
-                    Text("• Masked SNI host & payload logging, IP Hunter, VPN Tethering, and Split Tunneling.")
+                    Text("• Preserves your custom servers and payloads during updates.")
                 }
             },
             confirmButton = {
                 Button(
-                    onClick = {
-                        onSyncConfigs()
-                        onDismiss()
-                    },
+                    onClick = onSyncConfigs,
+                    enabled = !isUpdating,
                 ) {
-                    Text("Sync Configs")
+                    if (isUpdating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = DarkInkPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Checking...")
+                    } else {
+                        Text("Update Servers")
+                    }
                 }
             },
             dismissButton = {

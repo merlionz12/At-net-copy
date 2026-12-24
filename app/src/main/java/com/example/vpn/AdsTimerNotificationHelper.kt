@@ -134,7 +134,11 @@ object AdsTimerNotificationHelper {
         }
     }
 
-    fun shouldShowTimerNotification(status: ConnectionStatus): Boolean = false
+    fun shouldShowTimerNotification(status: ConnectionStatus): Boolean =
+        status == ConnectionStatus.CONNECTING ||
+            status == ConnectionStatus.RECONNECTING ||
+            status == ConnectionStatus.CONNECTED ||
+            status == ConnectionStatus.DISCONNECTING
 
     fun cancelTimerNotification(context: Context) {
         runCatching {

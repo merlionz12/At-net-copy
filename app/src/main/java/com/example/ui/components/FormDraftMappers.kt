@@ -47,9 +47,15 @@ internal fun applyServerDraftToInitialFields(
     fun pick(key: String, fallback: String): String =
         draft[key]?.takeIf { it.isNotEmpty() } ?: fallback
 
+    val resolvedServerType = draft[FormDraftPrefs.SRV_SERVER_TYPE]
+        ?.takeIf { it.isNotBlank() }
+        ?.let { ServerNeedType.fromString(it) }
+        ?: base.serverType
+
     return base.copy(
         serverName = pick(FormDraftPrefs.SRV_NAME, base.serverName),
         subname = pick(FormDraftPrefs.SRV_SUBNAME, base.subname),
+        serverType = resolvedServerType,
         host = pick(FormDraftPrefs.SRV_HOST, base.host),
         username = pick(FormDraftPrefs.SRV_USERNAME, base.username),
         password = pick(FormDraftPrefs.SRV_PASSWORD, base.password),
@@ -86,11 +92,10 @@ internal fun applyTweakDraftToInitialFields(
         ?.let { raw ->
             TunnelType.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) || it.displayName.equals(raw, ignoreCase = true) }
         } ?: base.tunnelType
-    val serverNeed = draft[FormDraftPrefs.TWK_SERVER_NEED]
-        ?.takeIf { it.isNotBlank() }
-        ?.let { raw ->
-            ServerNeedType.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) || it.displayName.equals(raw, ignoreCase = true) }
-        } ?: base.serverNeed
+    val serverNeed = (draft[FormDraftPrefs.TWK_PAYLOAD_TYPE]?.takeIf { it.isNotBlank() }
+        ?: draft[FormDraftPrefs.TWK_SERVER_NEED]?.takeIf { it.isNotBlank() })
+        ?.let { raw -> ServerNeedType.fromString(raw) }
+        ?: base.serverNeed
     val tlsVersion = draft[FormDraftPrefs.TWK_TLS_VERSION]
         ?.takeIf { it.isNotBlank() }
         ?.let { TlsVersionOption.fromString(it) }

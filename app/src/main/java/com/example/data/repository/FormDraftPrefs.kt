@@ -110,16 +110,73 @@ class FormDraftPrefs(context: Context) {
         editor.apply()
     }
 
+    fun loadServerType(default: String = "Normal Server"): String {
+        val jsonObj = runCatching {
+            val raw = getString(KEY_SERVER_DRAFT_JSON, "")
+            if (raw.isNotBlank()) JSONObject(raw) else null
+        }.getOrNull()
+        val prefKey = SERVER_DRAFT_PREFIX + SRV_SERVER_TYPE
+        val resolved = if (prefs.contains(prefKey)) {
+            getString(prefKey, "")
+        } else {
+            jsonObj?.optString(SRV_SERVER_TYPE, "").orEmpty()
+        }
+        return resolved.ifBlank { default }
+    }
+
+    fun saveServerType(serverType: String) {
+        putString(KEY_ACTIVE_SERVER_TYPE_FILTER, serverType)
+        saveServerDraftField(SRV_SERVER_TYPE, serverType)
+    }
+
+    fun loadActiveServerTypeFilter(default: String = "Normal Server"): String {
+        val fromFilter = getString(KEY_ACTIVE_SERVER_TYPE_FILTER, "")
+        if (fromFilter.isNotBlank()) return fromFilter
+        val jsonObj = runCatching {
+            val raw = getString(ConfigRepository.KEY_TWEAKS_JSON, "")
+            if (raw.isNotBlank()) JSONObject(getString(KEY_TWEAK_DRAFT_JSON, "{}")) else null
+        }.getOrNull()
+        return jsonObj?.optString(TWK_PAYLOAD_TYPE, "").orEmpty().ifBlank { default }
+    }
+
+    fun saveActiveServerTypeFilter(serverType: String) {
+        putString(KEY_ACTIVE_SERVER_TYPE_FILTER, serverType)
+    }
+
+    fun loadPayloadType(default: String = "Normal Server"): String {
+        val jsonObj = runCatching {
+            val raw = getString(KEY_TWEAK_DRAFT_JSON, "")
+            if (raw.isNotBlank()) JSONObject(raw) else null
+        }.getOrNull()
+        val prefKey = TWEAK_DRAFT_PREFIX + TWK_PAYLOAD_TYPE
+        val legacyKey = TWEAK_DRAFT_PREFIX + TWK_SERVER_NEED
+        val resolved = when {
+            prefs.contains(prefKey) -> getString(prefKey, "")
+            jsonObj != null && jsonObj.has(TWK_PAYLOAD_TYPE) -> jsonObj.optString(TWK_PAYLOAD_TYPE, "")
+            prefs.contains(legacyKey) -> getString(legacyKey, "")
+            else -> jsonObj?.optString(TWK_SERVER_NEED, "").orEmpty()
+        }
+        return resolved.ifBlank { default }
+    }
+
+    fun savePayloadType(payloadType: String) {
+        putString(KEY_ACTIVE_SERVER_TYPE_FILTER, payloadType)
+        saveTweakDraftField(TWK_PAYLOAD_TYPE, payloadType)
+        saveTweakDraftField(TWK_SERVER_NEED, payloadType)
+    }
+
     companion object {
         const val SERVER_DRAFT_PREFIX = "draft_srv_"
         const val TWEAK_DRAFT_PREFIX = "draft_twk_"
         const val KEY_SERVER_DRAFT_JSON = "draft_server_json"
         const val KEY_TWEAK_DRAFT_JSON = "draft_tweak_json"
+        const val KEY_ACTIVE_SERVER_TYPE_FILTER = "active_server_type_filter"
 
         // All Add Server fields across SSH, DNSTT, UDP Hysteria, and OpenVPN
         const val SRV_PROTOCOL = "protocol"
         const val SRV_NAME = "serverName"
         const val SRV_SUBNAME = "subname"
+        const val SRV_SERVER_TYPE = "serverType"
         const val SRV_HOST = "serverHost"
         const val SRV_USERNAME = "username"
         const val SRV_PASSWORD = "password"
@@ -139,6 +196,7 @@ class FormDraftPrefs(context: Context) {
             SRV_PROTOCOL,
             SRV_NAME,
             SRV_SUBNAME,
+            SRV_SERVER_TYPE,
             SRV_HOST,
             SRV_USERNAME,
             SRV_PASSWORD,
@@ -160,6 +218,7 @@ class FormDraftPrefs(context: Context) {
         const val TWK_NAME = "networkName"
         const val TWK_INFO = "networkInfo"
         const val TWK_TUNNEL_MODE = "tunnelMode"
+        const val TWK_PAYLOAD_TYPE = "payloadType"
         const val TWK_SERVER_NEED = "serverNeed"
         const val TWK_PROXY_PORT = "proxyPort"
         const val TWK_USE_DEFAULT_PROXY = "useDefaultProxy"
@@ -190,6 +249,7 @@ class FormDraftPrefs(context: Context) {
             TWK_NAME,
             TWK_INFO,
             TWK_TUNNEL_MODE,
+            TWK_PAYLOAD_TYPE,
             TWK_SERVER_NEED,
             TWK_PROXY_PORT,
             TWK_USE_DEFAULT_PROXY,

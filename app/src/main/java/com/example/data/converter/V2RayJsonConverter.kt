@@ -261,12 +261,13 @@ object V2RayJsonConverter {
             tls.put("maxVersion", resolvedTlsVer.xrayVersion)
         }
 
-        val isXhttpNeed = tweak.serverNeed.equals("XHTTP", ignoreCase = true)
-        val isCdnWsNeed = tweak.serverNeed.equals("Cloudfront", ignoreCase = true) ||
-            tweak.serverNeed.equals("Alibaba", ignoreCase = true) ||
-            tweak.serverNeed.equals("CF Worker", ignoreCase = true) ||
-            tweak.serverNeed.equals("GCP", ignoreCase = true) ||
-            tweak.serverNeed.equals("Fastly", ignoreCase = true) ||
+        val activePayloadType = tweak.effectivePayloadType()
+        val isXhttpNeed = activePayloadType.equals("XHTTP", ignoreCase = true)
+        val isCdnWsNeed = activePayloadType.equals("Cloudfront", ignoreCase = true) ||
+            activePayloadType.equals("Alibaba", ignoreCase = true) ||
+            activePayloadType.equals("CF Worker", ignoreCase = true) ||
+            activePayloadType.equals("GCP", ignoreCase = true) ||
+            activePayloadType.equals("Fastly", ignoreCase = true) ||
             tweak.tunnelType.contains("WS", ignoreCase = true)
 
         if (isXhttpNeed) {

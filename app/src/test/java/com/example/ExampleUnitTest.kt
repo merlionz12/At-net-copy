@@ -1517,28 +1517,33 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun rawServersJs_isEncryptedAndDecryptsWithAesHelperSpec() {
-        val rawFile = File("src/main/res/raw/servers.js").takeIf { it.exists() }
-            ?: File("app/src/main/res/raw/servers.js")
-        assertTrue("Missing app/src/main/res/raw/servers.js", rawFile.exists())
-        val cipherB64 = rawFile.readText(Charsets.UTF_8).trim()
-        assertTrue(cipherB64.isNotEmpty())
-        assertFalse("servers.js must be encrypted, not plaintext JSON", cipherB64.startsWith("{"))
+    fun rawServersJson_containsValidSchemaAndSupportsAesHelperSpec() {
+        val rawFile = File("src/main/res/raw/servers.json").takeIf { it.exists() }
+            ?: File("app/src/main/res/raw/servers.json")
+        assertTrue("Missing app/src/main/res/raw/servers.json", rawFile.exists())
+        val plain = rawFile.readText(Charsets.UTF_8).trim()
+        assertTrue("servers.json must be valid JSON object", plain.startsWith("{") && plain.endsWith("}"))
+        assertTrue(plain.contains("\"configVersion\""))
+        assertTrue(plain.contains("\"servers\""))
+        assertTrue(plain.contains("\"tweaks\""))
+        assertTrue(plain.contains("\"serverType\""))
+        assertTrue(plain.contains("\"payloadType\""))
+        assertTrue(plain.contains("\"v2rayType\""))
 
-        // Mirror com.technore.tunnel.utils.AESHelper (SHA-256 key, 16-byte zero IV, AES/CBC/PKCS7Padding)
+        // Verify AESHelper spec (SHA-256 key, 16-byte zero IV, AES/CBC/PKCS5Padding) round-trips cleanly
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         val keyBytes = digest.digest(
             com.example.data.repository.EncryptedConfigLoader.DEFAULT_CONFIG_PASSWORD.toByteArray(Charsets.UTF_8),
         )
         val keySpec = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
         val ivSpec = javax.crypto.spec.IvParameterSpec(ByteArray(16))
-        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec, ivSpec)
-        val plain = String(cipher.doFinal(java.util.Base64.getDecoder().decode(cipherB64)), Charsets.UTF_8)
-
-        assertTrue(plain.contains("\"configVersion\""))
-        assertTrue(plain.contains("\"servers\""))
-        assertTrue(plain.contains("\"tweaks\""))
+        val encryptCipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        encryptCipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keySpec, ivSpec)
+        val encryptedB64 = java.util.Base64.getEncoder().encodeToString(encryptCipher.doFinal(plain.toByteArray(Charsets.UTF_8)))
+        val decryptCipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        decryptCipher.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec, ivSpec)
+        val roundTripped = String(decryptCipher.doFinal(java.util.Base64.getDecoder().decode(encryptedB64)), Charsets.UTF_8)
+        assertEquals(plain, roundTripped)
     }
 
     @Test
@@ -1578,6 +1583,7 @@ class ExampleUnitTest {
             com.example.data.repository.FormDraftPrefs.SRV_PROTOCOL to ProtocolType.DNSTT.name,
             com.example.data.repository.FormDraftPrefs.SRV_NAME to "SG Node",
             com.example.data.repository.FormDraftPrefs.SRV_SUBNAME to "WS Server",
+            com.example.data.repository.FormDraftPrefs.SRV_SERVER_TYPE to "CLOUDFRONT",
             com.example.data.repository.FormDraftPrefs.SRV_HOST to "sg.example.com",
             com.example.data.repository.FormDraftPrefs.SRV_USERNAME to "alice",
             com.example.data.repository.FormDraftPrefs.SRV_PASSWORD to "secret",
@@ -1598,6 +1604,7 @@ class ExampleUnitTest {
         val baseServer = com.example.ui.components.InitialServerFields(
             serverName = "",
             subname = "WS Server",
+            serverType = com.example.data.model.ServerNeedType.NORMAL,
             host = "",
             countryCode = "UN",
             tcpPortText = "110",
@@ -1625,6 +1632,7 @@ class ExampleUnitTest {
         )
         val mergedServer = com.example.ui.components.applyServerDraftToInitialFields(baseServer, serverDraft)
         assertEquals("SG Node", mergedServer.serverName)
+        assertEquals(com.example.data.model.ServerNeedType.CLOUDFRONT, mergedServer.serverType)
         assertEquals("sg.example.com", mergedServer.host)
         assertEquals("alice", mergedServer.username)
         assertEquals("secret", mergedServer.password)
@@ -1645,6 +1653,7 @@ class ExampleUnitTest {
             com.example.data.repository.FormDraftPrefs.TWK_NAME to "My Payload",
             com.example.data.repository.FormDraftPrefs.TWK_INFO to "Fast CDN",
             com.example.data.repository.FormDraftPrefs.TWK_TUNNEL_MODE to "SSL_PAYLOAD_WS",
+            com.example.data.repository.FormDraftPrefs.TWK_PAYLOAD_TYPE to "CLOUDFRONT",
             com.example.data.repository.FormDraftPrefs.TWK_SERVER_NEED to "CLOUDFRONT",
             com.example.data.repository.FormDraftPrefs.TWK_PROXY_PORT to "8080",
             com.example.data.repository.FormDraftPrefs.TWK_USE_DEFAULT_PROXY to "true",
@@ -1778,13 +1787,13 @@ class ExampleUnitTest {
             ),
         )
 
-        // Timer notification disappears on connect, while active, and when Disconnected
+        // Timer notification shows when connecting/reconnecting/connected/disconnecting and disappears when Disconnected/Error
         assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.DISCONNECTED))
         assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.ERROR))
-        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.CONNECTING))
-        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.RECONNECTING))
-        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.CONNECTED))
-        assertFalse(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.DISCONNECTING))
+        assertTrue(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.CONNECTING))
+        assertTrue(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.RECONNECTING))
+        assertTrue(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.CONNECTED))
+        assertTrue(com.example.vpn.AdsTimerNotificationHelper.shouldShowTimerNotification(com.example.vpn.ConnectionStatus.DISCONNECTING))
 
         // Reconnecting countdown stays paused and status text renders properly
         assertEquals(
@@ -1982,5 +1991,125 @@ class ExampleUnitTest {
         assertTrue(maskedIp.all { it == '*' } && maskedIp.length >= 10)
         assertTrue(maskedSni.all { it == '*' } && maskedSni.length >= 10)
         assertTrue(maskedPayload.all { it == '*' } && maskedPayload.length >= 24)
+    }
+
+    @Test
+    fun serverTypeAndPayloadType_matchingAndPersistenceWork() {
+        val expectedLabels = listOf(
+            "Normal Server",
+            "Cloudfront",
+            "Alibaba",
+            "CF Worker",
+            "GCP",
+            "Fastly",
+            "XHTTP",
+        )
+        assertEquals(
+            expectedLabels,
+            com.example.data.model.ServerNeedType.SELECTABLE_TYPES.map { it.displayName },
+        )
+
+        val ovpnNormal = ServerProfile(
+            id = "s_ovpn_norm",
+            name = "OVPN Normal",
+            countryCode = "SG",
+            protocol = ProtocolType.OPENVPN,
+            serverType = "Normal Server",
+            host = "1.1.1.1",
+            port = 110,
+        )
+        val sshCf = ServerProfile(
+            id = "s_ssh_cf",
+            name = "SSH CF",
+            countryCode = "SG",
+            protocol = ProtocolType.SSH,
+            serverType = "Cloudfront",
+            host = "2.2.2.2",
+            port = 22,
+        )
+        val sshLegacyWs = ServerProfile(
+            id = "s_ssh_ws",
+            name = "SSH Legacy",
+            countryCode = "US",
+            protocol = ProtocolType.SSH,
+            serverType = "WS Server",
+            host = "3.3.3.3",
+            port = 22,
+        )
+        val dnstt = ServerProfile(
+            id = "s_dnstt",
+            name = "DNSTT",
+            countryCode = "SG",
+            protocol = ProtocolType.DNSTT,
+            serverType = "",
+            host = "4.4.4.4",
+            port = 53,
+        )
+        val v2ray = ServerProfile(
+            id = "s_v2",
+            name = "V2Ray",
+            countryCode = "SG",
+            protocol = ProtocolType.V2RAY,
+            serverType = "",
+            host = "5.5.5.5",
+            port = 443,
+        )
+
+        assertTrue(ovpnNormal.supportsServerType())
+        assertTrue(sshCf.supportsServerType())
+        assertFalse(dnstt.supportsServerType())
+        assertFalse(v2ray.supportsServerType())
+
+        assertTrue(ovpnNormal.matchesPayloadType("Normal Server"))
+        assertFalse(ovpnNormal.matchesPayloadType("Cloudfront"))
+        assertTrue(sshCf.matchesPayloadType("CloudFront"))
+        assertFalse(sshCf.matchesPayloadType("Fastly"))
+        assertTrue(sshLegacyWs.matchesPayloadType("Normal Server"))
+        assertFalse(sshLegacyWs.matchesPayloadType("Alibaba"))
+        assertTrue(dnstt.matchesPayloadType("Cloudfront"))
+        assertTrue(v2ray.matchesPayloadType("XHTTP"))
+
+        val cfTweak = TweakProfile(
+            id = "t_cf",
+            name = "CF SSH",
+            networkTag = "Test",
+            tunnelType = "Http/Ws Proxy",
+            serverNeed = "Cloudfront",
+            payloadType = "CF Worker",
+            targetProtocol = ProtocolType.SSH,
+            supportedProtocols = listOf(ProtocolType.SSH),
+        )
+        assertEquals("CF Worker", cfTweak.effectivePayloadType())
+        assertTrue(cfTweak.requiresServerTypeMatch())
+
+        val v2Tweak = TweakProfile(
+            id = "t_v2",
+            name = "V2Ray",
+            networkTag = "Test",
+            tunnelType = "V2ray",
+            targetProtocol = ProtocolType.V2RAY,
+            supportedProtocols = listOf(ProtocolType.V2RAY),
+            setupMode = SetupMode.V2RAY_SNI_OVERRIDE,
+        )
+        assertFalse(v2Tweak.requiresServerTypeMatch())
+
+        val twkMap = com.example.data.repository.ConfigRepository.tweakFieldsToMap(cfTweak)
+        assertEquals("CF Worker", twkMap["payloadType"])
+        assertEquals("CF Worker", twkMap["serverNeed"])
+        val restoredTwk = com.example.data.repository.ConfigRepository.tweakFromFieldMap(twkMap)
+        assertEquals("CF Worker", restoredTwk.payloadType)
+        assertEquals("CF Worker", restoredTwk.serverNeed)
+
+        // Legacy fallback from serverNeed when payloadType is absent
+        val legacyMap = twkMap.toMutableMap().apply {
+            remove("payloadType")
+            put("serverNeed", "Fastly")
+        }
+        val legacyRestored = com.example.data.repository.ConfigRepository.tweakFromFieldMap(legacyMap)
+        assertEquals("Fastly", legacyRestored.effectivePayloadType())
+
+        val srvMap = com.example.data.repository.ConfigRepository.serverFieldsToMap(sshCf)
+        assertEquals("Cloudfront", srvMap["serverType"])
+        assertEquals("Cloudfront", com.example.data.repository.ConfigRepository.serverFromFieldMap(srvMap).serverType)
     }
 }

@@ -33,12 +33,14 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
@@ -77,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -89,9 +92,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.ProtocolType
+import com.example.data.model.ServerNeedType
 import com.example.data.model.ServerProfile
 import com.example.data.model.TweakProfile
 import com.example.data.repository.AppPreferences
+import com.example.data.repository.FormDraftPrefs
 import com.example.ui.InstalledAppItem
 import com.example.ui.theme.DarkInkPrimary
 import com.example.ui.theme.DarkInkSecondary
@@ -112,6 +117,7 @@ fun ServerSelectorSheet(
     isProbing: Boolean,
     initialProtocolFilter: ProtocolType?,
     allowedProtocols: Set<ProtocolType> = ProtocolType.entries.toSet(),
+    requiredServerType: String? = null,
     initialStartOnAddTab: Boolean = false,
     onSelect: (ServerProfile) -> Unit,
     onSaveServer: (ServerProfile) -> Unit,
@@ -120,6 +126,8 @@ fun ServerSelectorSheet(
     onProbeAll: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val draftPrefs = remember(context) { FormDraftPrefs(context) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val lockedProtocol = remember(allowedProtocols) { allowedProtocols.singleOrNull() }
     var activeTab by remember(initialStartOnAddTab) {
@@ -127,31 +135,47 @@ fun ServerSelectorSheet(
     }
     var editingServer by remember { mutableStateOf<ServerProfile?>(null) }
 
-    var protocolFilter by remember(initialProtocolFilter, allowedProtocols) {
-        mutableStateOf(
-            when {
-                lockedProtocol != null -> lockedProtocol
-                initialProtocolFilter != null && initialProtocolFilter in allowedProtocols -> initialProtocolFilter
-                else -> null
-            },
-        )
+    val activeProto = remember(lockedProtocol, initialProtocolFilter, allowedProtocols) {
+        when {
+            lockedProtocol != null -> lockedProtocol
+            initialProtocolFilter != null && initialProtocolFilter in allowedProtocols -> initialProtocolFilter
+            else -> null
+        }
+    }
+    val lockedServerType = remember(requiredServerType) {
+        requiredServerType?.takeIf { it.isNotBlank() }?.let { ServerNeedType.fromString(it) }
+    }
+    val selectedServerType = remember(lockedServerType) {
+        lockedServerType ?: ServerNeedType.fromString(draftPrefs.loadActiveServerTypeFilter())
     }
     var searchQuery by remember { mutableStateOf("") }
+    val showServerTypeSpinner = when {
+        activeProto == ProtocolType.DNSTT || activeProto == ProtocolType.V2RAY || activeProto == ProtocolType.HYSTERIA2 -> false
+        activeProto == ProtocolType.OPENVPN || activeProto == ProtocolType.SSH -> true
+        else -> allowedProtocols.any { it == ProtocolType.OPENVPN || it == ProtocolType.SSH }
+    }
+    val activeServerType = lockedServerType ?: selectedServerType
 
-    val compatibleServers = remember(servers, allowedProtocols) {
-        servers.filter { it.isAutoSelect || it.protocol in allowedProtocols }
+    val compatibleServers = remember(servers, allowedProtocols, lockedServerType) {
+        servers.filter { server ->
+            server.isAutoSelect || (
+                server.protocol in allowedProtocols &&
+                    (lockedServerType == null || server.matchesPayloadType(lockedServerType.displayName))
+                )
+        }
     }
 
-    val filtered = remember(compatibleServers, protocolFilter, searchQuery, lockedProtocol) {
-        val activeProto = lockedProtocol ?: protocolFilter
+    val filtered = remember(compatibleServers, activeProto, searchQuery, showServerTypeSpinner, activeServerType) {
         compatibleServers.filter { server ->
             val matchesProto = server.isAutoSelect || activeProto == null || server.protocol == activeProto
+            val matchesServerType = server.isAutoSelect || !showServerTypeSpinner || !server.supportsServerType() ||
+                server.matchesPayloadType(activeServerType.displayName)
             val matchesQuery = searchQuery.isBlank() ||
                 server.name.contains(searchQuery, ignoreCase = true) ||
                 server.countryCode.contains(searchQuery, ignoreCase = true) ||
                 server.serverType.contains(searchQuery, ignoreCase = true) ||
                 server.protocol.badgeLabel.contains(searchQuery, ignoreCase = true)
-            matchesProto && matchesQuery
+            matchesProto && matchesServerType && matchesQuery
         }
     }
 
@@ -306,40 +330,6 @@ fun ServerSelectorSheet(
                     }
 
                     Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (lockedProtocol != null) {
-                            FilterChip(
-                                selected = true,
-                                onClick = {},
-                                label = { Text("${lockedProtocol.badgeLabel} Only (Payload Setup)") },
-                                modifier = Modifier.testTag("filter_proto_${lockedProtocol.name.lowercase()}"),
-                            )
-                        } else {
-                            FilterChip(
-                                selected = protocolFilter == null,
-                                onClick = { protocolFilter = null },
-                                label = { Text("All") },
-                                modifier = Modifier.testTag("filter_proto_all"),
-                            )
-                            ProtocolType.entries
-                                .filter { it in allowedProtocols }
-                                .forEach { proto ->
-                                    FilterChip(
-                                        selected = protocolFilter == proto,
-                                        onClick = { protocolFilter = if (protocolFilter == proto) null else proto },
-                                        label = { Text(proto.badgeLabel) },
-                                        modifier = Modifier.testTag("filter_proto_${proto.name.lowercase()}"),
-                                    )
-                                }
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
                     if (filtered.isEmpty()) {
                         Box(
                             modifier = Modifier
@@ -359,16 +349,20 @@ fun ServerSelectorSheet(
                                 )
                                 Text(
                                     text = when {
+                                        compatibleServers.isEmpty() && lockedProtocol != null && lockedServerType != null ->
+                                            "No ${lockedProtocol.badgeLabel} (${lockedServerType.displayName}) servers yet"
                                         compatibleServers.isEmpty() && lockedProtocol != null ->
                                             "No ${lockedProtocol.badgeLabel} servers added yet"
                                         compatibleServers.isEmpty() ->
                                             "No custom servers added yet"
+                                        showServerTypeSpinner ->
+                                            "No ${activeServerType.displayName} servers match the filter"
                                         else ->
                                             "No servers match the filter"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                 )
-                                if (compatibleServers.isEmpty()) {
+                                if (compatibleServers.isEmpty() || showServerTypeSpinner) {
                                     Button(
                                         onClick = {
                                             editingServer = null
@@ -436,6 +430,7 @@ fun ServerSelectorSheet(
                                 ?: initialProtocolFilter
                                 ?: allowedProtocols.firstOrNull()
                                 ?: ProtocolType.OPENVPN,
+                            initialServerType = if (showServerTypeSpinner) activeServerType else null,
                             lockedProtocols = null,
                             onPreviewXray = onPreviewXray,
                             onSave = { saved ->
@@ -595,6 +590,33 @@ fun TweakSelectorSheet(
         mutableStateOf(initialStartOnCustomSetup)
     }
     var editingTweak by remember { mutableStateOf<TweakProfile?>(null) }
+    var showSearchBar by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var protocolFilter by remember { mutableStateOf<ProtocolType?>(null) }
+
+    val protocolFilterButtons = remember {
+        listOf(
+            ProtocolType.OPENVPN to "OVPN",
+            ProtocolType.SSH to "SSH",
+            ProtocolType.HYSTERIA2 to "UDP",
+            ProtocolType.DNSTT to "DNSTT",
+            ProtocolType.V2RAY to "V2RAY",
+        )
+    }
+
+    val filteredTweaks = remember(tweaks, protocolFilter, searchQuery) {
+        tweaks.filter { tweak ->
+            val matchesProto = protocolFilter == null || protocolFilter in tweak.compatibleProtocols()
+            val q = searchQuery.trim()
+            val matchesQuery = q.isEmpty() ||
+                tweak.name.contains(q, ignoreCase = true) ||
+                tweak.networkTag.contains(q, ignoreCase = true) ||
+                tweak.tweakInfo.contains(q, ignoreCase = true) ||
+                tweak.tunnelType.contains(q, ignoreCase = true) ||
+                tweak.effectivePayloadType().contains(q, ignoreCase = true)
+            matchesProto && matchesQuery
+        }
+    }
 
     if (isCustomSetupMode) {
         BackHandler {
@@ -655,7 +677,7 @@ fun TweakSelectorSheet(
                     ) {
                         TweakSetupForm(
                             editingTweak = editingTweak,
-                            initialProtocol = editingTweak?.targetProtocol ?: activeProtocol,
+                            initialProtocol = editingTweak?.targetProtocol ?: protocolFilter ?: activeProtocol,
                             onSave = { saved ->
                                 onSaveTweak(saved)
                                 editingTweak = null
@@ -669,16 +691,31 @@ fun TweakSelectorSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Network Tweaks & Payloads",
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = "Active protocol: ${activeProtocol.badgeLabel}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                showSearchBar = !showSearchBar
+                                if (!showSearchBar) searchQuery = ""
+                            },
+                            modifier = Modifier.testTag("tweak_search_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
+                                contentDescription = if (showSearchBar) "Close Search" else "Search Payloads",
+                                tint = EmeraldBright,
                             )
                         }
                         Button(
@@ -697,8 +734,57 @@ fun TweakSelectorSheet(
                         }
                     }
 
+                    if (showSearchBar) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text("Search payload name, info, or type...") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Search, contentDescription = null)
+                            },
+                            trailingIcon = if (searchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear Search")
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tweak_search_input"),
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = protocolFilter == null,
+                            onClick = { protocolFilter = null },
+                            label = { Text("All") },
+                            modifier = Modifier.testTag("tweak_filter_proto_all"),
+                        )
+                        protocolFilterButtons.forEach { (proto, label) ->
+                            FilterChip(
+                                selected = protocolFilter == proto,
+                                onClick = { protocolFilter = if (protocolFilter == proto) null else proto },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("tweak_filter_proto_${proto.name.lowercase()}"),
+                            )
+                        }
+                    }
+
                     Spacer(Modifier.height(10.dp))
-                    if (tweaks.isEmpty()) {
+                    if (filteredTweaks.isEmpty()) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -716,7 +802,15 @@ fun TweakSelectorSheet(
                                     modifier = Modifier.size(36.dp),
                                 )
                                 Text(
-                                    text = "No custom payloads or tweaks added yet",
+                                    text = when {
+                                        tweaks.isEmpty() -> "No custom payloads or tweaks added yet"
+                                        protocolFilter != null -> {
+                                            val label = protocolFilterButtons.firstOrNull { it.first == protocolFilter }?.second
+                                                ?: protocolFilter!!.badgeLabel
+                                            "No $label payloads match the filter"
+                                        }
+                                        else -> "No payloads match your search"
+                                    },
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Button(
@@ -739,7 +833,7 @@ fun TweakSelectorSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             contentPadding = PaddingValues(bottom = 24.dp),
                         ) {
-                            items(tweaks, key = { it.id }) { tweak ->
+                            items(filteredTweaks, key = { it.id }) { tweak ->
                                 val isSelected = tweak.id == selectedTweakId
                                 val compatible = activeProtocol in tweak.compatibleProtocols()
                                 Card(
@@ -780,6 +874,10 @@ fun TweakSelectorSheet(
                                             Text(
                                                 text = buildString {
                                                     append(tweak.tweakInfo.ifBlank { tweak.networkTag })
+                                                    if (tweak.requiresServerTypeMatch()) {
+                                                        append(" • ")
+                                                        append(tweak.effectivePayloadType())
+                                                    }
                                                     append(" • ")
                                                     append(tweak.tunnelType.ifBlank { tweak.setupMode.displayName })
                                                     if (tweak.udpUpMbps != null && tweak.udpDownMbps != null) {

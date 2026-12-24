@@ -214,6 +214,7 @@ private enum class TweakProtocolCategory(val displayName: String) {
 internal data class InitialServerFields(
     val serverName: String,
     val subname: String,
+    val serverType: ServerNeedType,
     val host: String,
     val countryCode: String,
     val tcpPortText: String,
@@ -243,8 +244,14 @@ internal data class InitialServerFields(
 private fun buildInitialServerFields(
     srv: ServerProfile?,
     resolvedProto: ProtocolType,
+    defaultServerType: ServerNeedType = ServerNeedType.NORMAL,
 ): InitialServerFields {
-    val sub = srv?.serverType ?: if (resolvedProto == ProtocolType.HYSTERIA2) "UDP TEST" else "WS Server"
+    val sub = srv?.serverType ?: if (resolvedProto == ProtocolType.HYSTERIA2) "UDP TEST" else ServerNeedType.NORMAL.displayName
+    val resolvedSrvType = if (srv != null && srv.supportsServerType()) {
+        ServerNeedType.fromString(srv.serverType)
+    } else {
+        defaultServerType
+    }
     val rawHost = if (srv != null) {
         val raw = srv.host.trim()
         if (srv.protocol == ProtocolType.HYSTERIA2 &&
@@ -272,6 +279,7 @@ private fun buildInitialServerFields(
     return InitialServerFields(
         serverName = srv?.name.orEmpty(),
         subname = sub,
+        serverType = resolvedSrvType,
         host = rawHost,
         countryCode = srv?.countryCode?.ifBlank { "UN" } ?: "UN",
         tcpPortText = (srv?.tcpPort ?: 110).toString(),
@@ -303,6 +311,7 @@ private fun buildInitialServerFields(
 fun ServerSetupForm(
     editingServer: ServerProfile? = null,
     initialProtocol: ProtocolType = ProtocolType.OPENVPN,
+    initialServerType: ServerNeedType? = null,
     lockedProtocols: Set<ProtocolType>? = null,
     onPreviewXray: (String) -> Result<String>,
     onSave: (ServerProfile) -> Unit,
@@ -336,14 +345,22 @@ fun ServerSetupForm(
             allowedProtocols = allowedPillProtocols,
         )
     }
-    val init = remember(editKey, resolvedInitialProtocol) {
-        val base = buildInitialServerFields(editingServer, resolvedInitialProtocol)
+    val defaultServerType = remember(editKey, initialServerType) {
+        initialServerType ?: ServerNeedType.fromString(draftPrefs.loadServerType())
+    }
+    val init = remember(editKey, resolvedInitialProtocol, defaultServerType) {
+        val base = buildInitialServerFields(editingServer, resolvedInitialProtocol, defaultServerType)
         if (editingServer == null) applyServerDraftToInitialFields(base, savedDraft) else base
     }
 
     var selectedProtocol by remember(editKey, resolvedInitialProtocol) { mutableStateOf(resolvedInitialProtocol) }
     var serverName by remember(editKey) { mutableStateOf(init.serverName) }
     var subname by remember(editKey) { mutableStateOf(init.subname) }
+    var serverType by remember(editKey, initialServerType) {
+        mutableStateOf(
+            if (editingServer != null) init.serverType else (initialServerType ?: init.serverType),
+        )
+    }
     var host by remember(editKey) { mutableStateOf(init.host) }
 
     // Ports & Auth
@@ -485,24 +502,43 @@ fun ServerSetupForm(
                 .testTag("create_server_name_input"),
         )
 
-        OutlinedTextField(
-            value = subname,
-            onValueChange = {
-                subname = it
-                saveDraft(FormDraftPrefs.SRV_SUBNAME, it)
-            },
-            label = { Text("Subname") },
-            placeholder = {
-                Text(
-                    if (selectedProtocol == ProtocolType.HYSTERIA2) "e.g. UDP TEST" else "e.g. WS Server, Cloudfront",
+        when (selectedProtocol) {
+            ProtocolType.OPENVPN, ProtocolType.SSH -> {
+                AtNetDropdownField(
+                    label = "Server Type",
+                    selectedLabel = serverType.displayName,
+                    options = ServerNeedType.SELECTABLE_TYPES.map { it.displayName to it },
+                    onSelect = { selected ->
+                        serverType = selected
+                        subname = selected.displayName
+                        if (editingServer == null) {
+                            draftPrefs.saveServerType(selected.displayName)
+                            saveDraft(FormDraftPrefs.SRV_SUBNAME, selected.displayName)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_server_type_spinner"),
                 )
-            },
-            colors = darkOutlinedTextFieldColors(),
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("create_server_subname_input"),
-        )
+            }
+            ProtocolType.HYSTERIA2 -> {
+                OutlinedTextField(
+                    value = subname,
+                    onValueChange = {
+                        subname = it
+                        saveDraft(FormDraftPrefs.SRV_SUBNAME, it)
+                    },
+                    label = { Text("Subname") },
+                    placeholder = { Text("e.g. UDP TEST") },
+                    colors = darkOutlinedTextFieldColors(),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("create_server_subname_input"),
+                )
+            }
+            ProtocolType.DNSTT, ProtocolType.V2RAY -> Unit
+        }
 
         OutlinedTextField(
             value = host,
@@ -1070,8 +1106,10 @@ fun ServerSetupForm(
                         countryCode = init.countryCode,
                         isCustom = true,
                         protocol = selectedProtocol,
-                        serverType = subname.trim().ifBlank {
-                            if (selectedProtocol == ProtocolType.HYSTERIA2) "UDP TEST" else "WS Server"
+                        serverType = when (selectedProtocol) {
+                            ProtocolType.OPENVPN, ProtocolType.SSH -> serverType.displayName
+                            ProtocolType.HYSTERIA2 -> subname.trim().ifBlank { "UDP TEST" }
+                            ProtocolType.DNSTT, ProtocolType.V2RAY -> ""
                         },
                         host = effectiveHost,
                         port = primaryPort,
@@ -1318,8 +1356,7 @@ private fun buildInitialTweakFields(twk: TweakProfile?): InitialTweakFields {
         TunnelType.HTTP_WS_PROXY
     }
     val sNeed = if (twk != null) {
-        ServerNeedType.entries.firstOrNull { it.displayName.equals(twk.serverNeed, ignoreCase = true) }
-            ?: ServerNeedType.NORMAL
+        ServerNeedType.fromString(twk.effectivePayloadType())
     } else {
         ServerNeedType.NORMAL
     }
@@ -1589,16 +1626,18 @@ fun TweakSetupForm(
                         modifier = Modifier.weight(1.2f),
                     )
                     AtNetDropdownField(
-                        label = "Server Need",
+                        label = "Payload Type",
                         selectedLabel = serverNeed.displayName,
-                        options = ServerNeedType.entries
-                            .filter { it != ServerNeedType.WS_SERVER }
-                            .map { it.displayName to it },
+                        options = ServerNeedType.SELECTABLE_TYPES.map { it.displayName to it },
                         onSelect = {
                             serverNeed = it
-                            saveDraft(FormDraftPrefs.TWK_SERVER_NEED, it.name)
+                            if (editingTweak == null) {
+                                draftPrefs.savePayloadType(it.displayName)
+                            }
                         },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("tweak_payload_type_spinner"),
                     )
                 }
 
@@ -2185,6 +2224,7 @@ fun TweakSetupForm(
                         tweakInfo = tweakInfo.trim(),
                         tunnelType = effectiveTunnelType.displayName,
                         serverNeed = serverNeed.displayName,
+                        payloadType = serverNeed.displayName,
                         useDefaultProxy = hasProxy && !isV2rayProxyPayload && useDefaultProxy,
                         targetProtocol = resolvedTargetProtocol,
                         supportedProtocols = resolvedProtocols,

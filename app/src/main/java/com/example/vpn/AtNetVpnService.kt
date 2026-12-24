@@ -142,7 +142,13 @@ abstract class AtNetVpnService : VpnService() {
                 liveReconnectCount.set(0L)
                 connectedSinceMs = 0L
                 activeSessionServerName = resolveSelectedServerDisplayName()
-                AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
+                AdsTimerNotificationHelper.showTimerNotification(
+                    context = applicationContext,
+                    remainingMillis = VpnRuntimeState.telemetry.value.remainingTimeMillis
+                        ?: lastKnownRemainingMillis.takeIf { it > 0L }
+                        ?: 3_600_000L,
+                    isCountingDown = false,
+                )
                 VpnRuntimeState.updateTelemetry {
                     it.copy(
                         status = ConnectionStatus.RECONNECTING,
@@ -170,7 +176,13 @@ abstract class AtNetVpnService : VpnService() {
                 liveReconnectCount.set(0L)
                 connectedSinceMs = 0L
                 activeSessionServerName = resolveSelectedServerDisplayName()
-                AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
+                AdsTimerNotificationHelper.showTimerNotification(
+                    context = applicationContext,
+                    remainingMillis = VpnRuntimeState.telemetry.value.remainingTimeMillis
+                        ?: lastKnownRemainingMillis.takeIf { it > 0L }
+                        ?: 3_600_000L,
+                    isCountingDown = false,
+                )
                 promoteToForeground("Connecting...")
                 val previousJob = connectJob
                 val attemptId = connectAttemptCounter.incrementAndGet()
@@ -343,7 +355,13 @@ abstract class AtNetVpnService : VpnService() {
                 .filter { it == enforcedProtocol }
                 .toSet()
                 .ifEmpty { setOf(enforcedProtocol) }
-            val compatibleServers = servers.filter { it.isAutoSelect || it.protocol in compatibleProtocols }
+            val requiredServerType = selectedTweak.takeIf { it.requiresServerTypeMatch() }?.effectivePayloadType()
+            val compatibleServers = servers.filter { srv ->
+                srv.isAutoSelect || (
+                    srv.protocol in compatibleProtocols &&
+                        (requiredServerType == null || srv.matchesPayloadType(requiredServerType))
+                    )
+            }
             val concreteCompatible = compatibleServers.filter { !it.isAutoSelect }
             val rawServer = compatibleServers.firstOrNull { it.id == prefs.selectedServerId }
                 ?: concreteCompatible.firstOrNull()
@@ -351,7 +369,8 @@ abstract class AtNetVpnService : VpnService() {
             rawSelectedServer = rawServer
             if (rawServer == null || concreteCompatible.isEmpty()) {
                 val requiredLabel = enforcedProtocol.badgeLabel
-                val msg = "No $requiredLabel Server configured for '${selectedTweak.name}'. Add a matching server via Custom Setup."
+                val typeSuffix = requiredServerType?.let { " ($it)" }.orEmpty()
+                val msg = "No $requiredLabel$typeSuffix Server configured for '${selectedTweak.name}'. Add a matching server via Custom Setup."
                 VpnRuntimeState.log(LogLevel.ERROR, msg, LogStyle.ERROR)
                 AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
                 VpnRuntimeState.updateTelemetry {
@@ -1329,7 +1348,11 @@ abstract class AtNetVpnService : VpnService() {
         telemetryJob = serviceScope.launch {
             var remaining = initialRemainingMillis.coerceAtLeast(0L) + VpnRuntimeState.consumePendingTimeMillis()
             lastKnownRemainingMillis = remaining
-            AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
+            AdsTimerNotificationHelper.showTimerNotification(
+                context = applicationContext,
+                remainingMillis = remaining,
+                isCountingDown = VpnRuntimeState.telemetry.value.status == ConnectionStatus.CONNECTED,
+            )
             VpnRuntimeState.updateTelemetry {
                 it.copy(remainingTimeMillis = remaining)
             }
@@ -1423,6 +1446,15 @@ abstract class AtNetVpnService : VpnService() {
                     bytesOut = upNow,
                     showChronometer = connectedSinceMs > 0L,
                 )
+                if (AdsTimerNotificationHelper.shouldShowTimerNotification(currentStatus)) {
+                    AdsTimerNotificationHelper.showTimerNotification(
+                        context = applicationContext,
+                        remainingMillis = remaining,
+                        isCountingDown = currentStatus == ConnectionStatus.CONNECTED,
+                    )
+                } else {
+                    AdsTimerNotificationHelper.cancelTimerNotification(applicationContext)
+                }
 
                 if (elapsed % 5L == 0L) {
                     val currentPrefs = repository.loadPreferences()

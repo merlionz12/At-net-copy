@@ -437,6 +437,7 @@ fun AtNetVpnDashboard(
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
                 AtNetBottomBar(
+                    isUpdating = uiState.isUpdatingConfig,
                     onUpdateClick = { viewModel.updateConfigs() },
                     onTelegramClick = { showTelegramDialog = true },
                     onExitClick = onExitApp,
@@ -738,6 +739,8 @@ fun AtNetVpnDashboard(
                             testTag = "server_selector_card",
                             title = selectedServer?.name ?: "Select ${requiredProto?.badgeLabel ?: ""} Server".replace("  ", " "),
                             subtitle = when {
+                                selectedServer == null && requiredProto != null && uiState.requiredServerType != null ->
+                                    "Tap to add ${requiredProto.badgeLabel} (${uiState.requiredServerType}) Server"
                                 selectedServer == null && requiredProto != null ->
                                     "Tap to add ${requiredProto.badgeLabel} Server"
                                 selectedServer == null -> "Tap to add Custom Server"
@@ -800,8 +803,20 @@ fun AtNetVpnDashboard(
                                 if (selectedTweak.v2rayTlsEnabled) append(" • TLS")
                             }
                             selectedTweak.isSslMode() && selectedTweak.tlsVersion.isNotBlank() ->
-                                "${selectedTweak.networkTag} • ${selectedTweak.setupMode.displayName} • ${selectedTweak.tlsVersion}"
-                            else -> "${selectedTweak.networkTag} • ${selectedTweak.setupMode.displayName}"
+                                buildString {
+                                    append(selectedTweak.networkTag)
+                                    if (selectedTweak.requiresServerTypeMatch()) {
+                                        append(" • ${selectedTweak.effectivePayloadType()}")
+                                    }
+                                    append(" • ${selectedTweak.setupMode.displayName} • ${selectedTweak.tlsVersion}")
+                                }
+                            else -> buildString {
+                                append(selectedTweak.networkTag)
+                                if (selectedTweak.requiresServerTypeMatch()) {
+                                    append(" • ${selectedTweak.effectivePayloadType()}")
+                                }
+                                append(" • ${selectedTweak.setupMode.displayName}")
+                            }
                         },
                         leadingIcon = {
                             Row(
@@ -936,7 +951,7 @@ fun AtNetVpnDashboard(
                                     }
                                     else -> {
                                         hideLogoOnConnect = true
-                                        viewModel.dismissTimerNotification()
+                                        viewModel.showTimerNotificationOnConnect()
                                         onRequestConnect()
                                     }
                                 }
@@ -993,6 +1008,7 @@ fun AtNetVpnDashboard(
             isProbing = uiState.isProbingLatencies,
             initialProtocolFilter = serverSheetInitialFilter,
             allowedProtocols = uiState.compatibleProtocols,
+            requiredServerType = uiState.requiredServerType,
             initialStartOnAddTab = serverSheetStartOnAdd,
             onSelect = { srv ->
                 viewModel.selectServer(srv)
@@ -1085,6 +1101,9 @@ fun AtNetVpnDashboard(
         UpdateNotesDialog(
             configVersion = uiState.preferences.configVersion,
             nativeCaps = telemetry.nativeCapabilities,
+            isUpdating = uiState.isUpdatingConfig,
+            statusMessage = uiState.updateStatusMessage,
+            remoteNotes = uiState.remoteUpdateNotes,
             onSyncConfigs = { viewModel.updateConfigs() },
             onDismiss = { showUpdateNotesDialog = false },
         )
@@ -1460,6 +1479,7 @@ private fun PowerStartStopButton(
 
 @Composable
 private fun AtNetBottomBar(
+    isUpdating: Boolean,
     onUpdateClick: () -> Unit,
     onTelegramClick: () -> Unit,
     onExitClick: () -> Unit,
@@ -1479,7 +1499,7 @@ private fun AtNetBottomBar(
             ) {
                 BottomBarItem(
                     icon = Icons.Rounded.GridView,
-                    label = "Update",
+                    label = if (isUpdating) "Updating..." else "Update",
                     testTag = "bottom_update_button",
                     onClick = onUpdateClick,
                 )

@@ -144,7 +144,7 @@ class ConfigRepository(private val context: Context) {
 
     suspend fun resetBuiltInDefaultsPreserveCustom(): Pair<List<ServerProfile>, List<TweakProfile>> =
         withContext(Dispatchers.IO) {
-            val bundled = EncryptedConfigLoader.loadBundledConfig(context)
+            val bundled = loadEffectiveBundledConfig()
             val customServers = normalizeServerList(readServersFromPrefsOrEmpty().filter { it.isCustom && !it.isAutoSelect })
             val customTweaks = readTweaksFromPrefsOrEmpty().filter { it.isCustom }
             val mergedServers = mergeServers(bundled.servers, customServers)
@@ -157,6 +157,52 @@ class ConfigRepository(private val context: Context) {
             }
             mergedServers to mergedTweaks
         }
+
+    fun hasCachedRemoteConfig(): Boolean =
+        getString(KEY_REMOTE_CONFIG_JSON, "").isNotBlank()
+
+    fun getRemoteUpdateNotes(): String =
+        getString(KEY_REMOTE_UPDATE_NOTES, "")
+
+    suspend fun saveRemoteConfigBundle(
+        rawJson: String,
+        configVersion: String,
+        notes: String = "",
+    ): Pair<List<ServerProfile>, List<TweakProfile>> = withContext(Dispatchers.IO) {
+        val parsed = EncryptedConfigLoader.parseConfigPayloadJson(rawJson)
+        val effectiveVersion = configVersion.ifBlank { parsed.configVersion }
+        prefs.edit()
+            .putString(KEY_REMOTE_CONFIG_JSON, rawJson)
+            .putString(KEY_REMOTE_UPDATE_NOTES, notes)
+            .apply()
+        val customServers = normalizeServerList(readServersFromPrefsOrEmpty().filter { it.isCustom && !it.isAutoSelect })
+        val customTweaks = readTweaksFromPrefsOrEmpty().filter { it.isCustom }
+        val mergedServers = mergeServers(parsed.servers, customServers)
+        val mergedTweaks = mergeTweaks(parsed.tweaks, customTweaks)
+        saveServersInternal(customServers, parsed.servers)
+        saveTweaksInternal(customTweaks, parsed.tweaks)
+        val currentPrefs = loadPreferences()
+        val updatedPrefs = currentPrefs.copy(
+            configVersion = effectiveVersion,
+            selectedServerId = currentPrefs.selectedServerId
+                .takeIf { id -> mergedServers.any { it.id == id } }
+                ?: mergedServers.firstOrNull()?.id.orEmpty(),
+            selectedTweakId = currentPrefs.selectedTweakId
+                .takeIf { id -> mergedTweaks.any { it.id == id } }
+                ?: mergedTweaks.firstOrNull()?.id.orEmpty(),
+        )
+        savePreferencesInternal(updatedPrefs, parsed.servers, parsed.tweaks)
+        mergedServers to mergedTweaks
+    }
+
+    private fun loadEffectiveBundledConfig(): BundledConfigPayload {
+        val cachedRemote = getString(KEY_REMOTE_CONFIG_JSON, "")
+        if (cachedRemote.isNotBlank()) {
+            val parsed = runCatching { EncryptedConfigLoader.parseConfigPayloadJson(cachedRemote) }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return EncryptedConfigLoader.loadBundledConfig(context)
+    }
 
     suspend fun loadPreferences(): AppPreferences = withContext(Dispatchers.IO) {
         val hasPrefsKeys = PREF_FIELD_KEYS.any { prefs.contains(it) }
@@ -380,7 +426,12 @@ class ConfigRepository(private val context: Context) {
                 }.joinToString(",")
             } ?: o.optString("supportedProtocols", "")
             val fields = TWEAK_FIELD_KEYS.associateWith { key ->
-                if (key == "supportedProtocols") supportedProtosStr else o.optString(key, "")
+                when (key) {
+                    "supportedProtocols" -> supportedProtosStr
+                    "payloadType" -> o.optString("payloadType", "").ifBlank { o.optString("serverNeed", "") }
+                    "serverNeed" -> o.optString("serverNeed", "").ifBlank { o.optString("payloadType", "") }
+                    else -> o.optString(key, "")
+                }
             }
             list += tweakFromFieldMap(fields)
         }
@@ -388,15 +439,17 @@ class ConfigRepository(private val context: Context) {
     }
 
     fun defaultServers(): List<ServerProfile> =
-        EncryptedConfigLoader.loadBundledConfig(context).servers
+        loadEffectiveBundledConfig().servers
 
     fun defaultTweaks(): List<TweakProfile> =
-        EncryptedConfigLoader.loadBundledConfig(context).tweaks
+        loadEffectiveBundledConfig().tweaks
 
     companion object {
         const val PREFS_NAME = "atnetvpn_prefs"
         const val KEY_SERVERS_JSON = "servers_json"
         const val KEY_TWEAKS_JSON = "tweaks_json"
+        const val KEY_REMOTE_CONFIG_JSON = "remote_config_json"
+        const val KEY_REMOTE_UPDATE_NOTES = "remote_update_notes"
         const val SERVER_KEY_PREFIX = "srv_"
         const val TWEAK_KEY_PREFIX = "twk_"
 
@@ -475,6 +528,7 @@ class ConfigRepository(private val context: Context) {
             "networkTag",
             "tweakInfo",
             "tunnelType",
+            "payloadType",
             "serverNeed",
             "useDefaultProxy",
             "targetProtocol",
@@ -606,7 +660,14 @@ class ConfigRepository(private val context: Context) {
                 isAutoSelect = fields["isAutoSelect"]?.toBooleanStrictOrNull() ?: false,
                 isCustom = fields["isCustom"]?.toBooleanStrictOrNull() ?: false,
                 protocol = proto,
-                serverType = str("serverType", "WS Server"),
+                serverType = str(
+                    "serverType",
+                    when (proto) {
+                        ProtocolType.OPENVPN, ProtocolType.SSH -> "Normal Server"
+                        ProtocolType.HYSTERIA2 -> "UDP TEST"
+                        ProtocolType.DNSTT, ProtocolType.V2RAY -> ""
+                    },
+                ),
                 host = fields["host"].orEmpty(),
                 port = basePort,
                 tcpPort = fields["tcpPort"]?.toIntOrNull() ?: basePort,
@@ -639,7 +700,8 @@ class ConfigRepository(private val context: Context) {
             "networkTag" to t.networkTag,
             "tweakInfo" to t.tweakInfo,
             "tunnelType" to t.tunnelType,
-            "serverNeed" to t.serverNeed,
+            "payloadType" to t.effectivePayloadType(),
+            "serverNeed" to t.effectivePayloadType(),
             "useDefaultProxy" to t.useDefaultProxy.toString(),
             "targetProtocol" to (t.targetProtocol?.name ?: ""),
             "supportedProtocols" to t.supportedProtocols.joinToString(",") { it.name },
@@ -687,13 +749,18 @@ class ConfigRepository(private val context: Context) {
                 ?.takeIf { it.isNotBlank() }
                 ?.let { runCatching { ProtocolType.valueOf(it.trim()) }.getOrNull() }
 
+            val resolvedPayloadType = fields["payloadType"]?.takeIf { it.isNotBlank() }
+                ?: fields["serverNeed"]?.takeIf { it.isNotBlank() }
+                ?: "Normal Server"
+
             return TweakProfile(
                 id = fields["id"].orEmpty(),
                 name = fields["name"].orEmpty(),
                 networkTag = str("networkTag", "Universal"),
                 tweakInfo = fields["tweakInfo"].orEmpty(),
                 tunnelType = str("tunnelType", "Http/Ws Proxy"),
-                serverNeed = str("serverNeed", "Normal Server"),
+                serverNeed = resolvedPayloadType,
+                payloadType = resolvedPayloadType,
                 useDefaultProxy = fields["useDefaultProxy"]?.toBooleanStrictOrNull() ?: false,
                 targetProtocol = targetProto,
                 supportedProtocols = protos,

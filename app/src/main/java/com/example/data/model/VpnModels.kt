@@ -32,6 +32,35 @@ enum class ServerNeedType(val displayName: String) {
     GCP("GCP"),
     FASTLY("Fastly"),
     XHTTP("XHTTP"),
+    ;
+
+    companion object {
+        val SELECTABLE_TYPES: List<ServerNeedType> = listOf(
+            NORMAL,
+            CLOUDFRONT,
+            ALIBABA,
+            CF_WORKER,
+            GCP,
+            FASTLY,
+            XHTTP,
+        )
+
+        private fun normalizeKey(raw: String?): String =
+            raw.orEmpty().lowercase().filter { it.isLetterOrDigit() }
+
+        fun fromString(value: String?): ServerNeedType {
+            val key = normalizeKey(value)
+            if (key.isEmpty() || key == "normal" || key == "normalserver" || key == "wsserver") {
+                return NORMAL
+            }
+            return SELECTABLE_TYPES.firstOrNull {
+                normalizeKey(it.displayName) == key || normalizeKey(it.name) == key
+            } ?: NORMAL
+        }
+
+        fun matches(a: String?, b: String?): Boolean =
+            fromString(a) == fromString(b)
+    }
 }
 
 enum class TunnelType(val displayName: String, val setupMode: SetupMode) {
@@ -219,6 +248,15 @@ data class ServerProfile(
     companion object {
         private val PORT_RANGE_REGEX = Regex("^\\d{1,5}-\\d{1,5}$")
     }
+
+    fun supportsServerType(): Boolean =
+        protocol == ProtocolType.OPENVPN || protocol == ProtocolType.SSH
+
+    fun matchesPayloadType(payloadType: String): Boolean {
+        if (isAutoSelect) return true
+        if (!supportsServerType()) return true
+        return ServerNeedType.matches(serverType, payloadType)
+    }
 }
 
 data class TweakProfile(
@@ -228,6 +266,7 @@ data class TweakProfile(
     val tweakInfo: String = "",
     val tunnelType: String = "Http/Ws Proxy",
     val serverNeed: String = "Normal Server",
+    val payloadType: String = serverNeed,
     val useDefaultProxy: Boolean = false,
     val targetProtocol: ProtocolType? = null,
     val supportedProtocols: List<ProtocolType>,
@@ -257,6 +296,15 @@ data class TweakProfile(
     val udpDownMbps: Int? = null,
     val udpRecvWindowConn: Long? = null,
 ) {
+    fun effectivePayloadType(): String =
+        ServerNeedType.fromString(payloadType.ifBlank { serverNeed }).displayName
+
+    fun requiresServerTypeMatch(): Boolean {
+        if (isV2rayTweak()) return false
+        val protos = compatibleProtocols()
+        return ProtocolType.OPENVPN in protos || ProtocolType.SSH in protos
+    }
+
     fun isV2rayTweak(): Boolean =
         setupMode == SetupMode.V2RAY_SNI_OVERRIDE ||
             targetProtocol == ProtocolType.V2RAY ||

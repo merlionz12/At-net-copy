@@ -15,15 +15,16 @@ data class BundledConfigPayload(
 )
 
 /**
- * Loads and decrypts the bundled configuration stored in `app/src/main/res/raw/servers.js`
- * using [AESHelper] (AES-256-CBC / PKCS7Padding, SHA-256 derived key, Base64 NO_WRAP).
+ * Loads the bundled configuration stored in `app/src/main/res/raw/servers.json`.
+ * Supports plaintext JSON directly as well as [AESHelper]-encrypted Base64 ciphertext
+ * (AES-256-CBC / PKCS7Padding, SHA-256 derived key, Base64 NO_WRAP).
  */
 object EncryptedConfigLoader {
 
     /**
-     * Passphrase matching the ciphertext stored in `res/raw/servers.js`.
-     * Replace this value and re-encrypt `res/raw/servers.js` with `AESHelper.encrypt(...)`
-     * when publishing your own configuration bundle.
+     * Passphrase used when `res/raw/servers.json` contains AESHelper-encrypted ciphertext.
+     * Replace this value and encrypt with `AESHelper.encrypt(...)` when publishing
+     * an encrypted configuration bundle.
      */
     const val DEFAULT_CONFIG_PASSWORD = "janjanyx"
 
@@ -53,11 +54,16 @@ object EncryptedConfigLoader {
         context: Context,
         password: String = DEFAULT_CONFIG_PASSWORD,
     ): BundledConfigPayload {
-        val encrypted = readRawEncryptedText(context)
-        if (encrypted.isBlank()) return BundledConfigPayload()
+        val rawContent = readRawEncryptedText(context)
+        if (rawContent.isBlank()) return BundledConfigPayload()
         return runCatching {
-            val decrypted = decryptConfigJson(encrypted, password)
-            parseConfigPayloadJson(decrypted)
+            val trimmed = rawContent.trim()
+            val plainJson = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                trimmed
+            } else {
+                decryptConfigJson(trimmed, password)
+            }
+            parseConfigPayloadJson(plainJson)
         }.getOrDefault(BundledConfigPayload())
     }
 
@@ -65,9 +71,19 @@ object EncryptedConfigLoader {
         val trimmed = rawJson.trim()
         if (trimmed.isBlank()) return BundledConfigPayload()
         val obj = JSONObject(trimmed)
-        val version = obj.optString("configVersion", "6.20").ifBlank { "6.20" }
-        val servers = parseServersArray(obj.optJSONArray("servers"))
-        val tweaks = parseTweaksArray(obj.optJSONArray("tweaks"))
+        val version = sequenceOf("configVersion", "version", "Version", "config_version", "ver", "releaseVersion")
+            .map { obj.optString(it, "").trim() }
+            .firstOrNull { it.isNotBlank() }
+            ?: "6.20"
+        val servers = parseServersArray(
+            obj.optJSONArray("servers") ?: obj.optJSONArray("Servers"),
+        )
+        val tweaks = parseTweaksArray(
+            obj.optJSONArray("tweaks")
+                ?: obj.optJSONArray("payloads")
+                ?: obj.optJSONArray("Payloads")
+                ?: obj.optJSONArray("Tweaks"),
+        )
         return BundledConfigPayload(
             configVersion = version,
             servers = servers,
@@ -103,7 +119,12 @@ object EncryptedConfigLoader {
                 }.joinToString(",")
             } ?: o.optString("supportedProtocols", "")
             val fields = ConfigRepository.TWEAK_FIELD_KEYS.associateWith { key ->
-                if (key == "supportedProtocols") supportedProtosStr else o.optString(key, "")
+                when (key) {
+                    "supportedProtocols" -> supportedProtosStr
+                    "payloadType" -> o.optString("payloadType", "").ifBlank { o.optString("serverNeed", "") }
+                    "serverNeed" -> o.optString("serverNeed", "").ifBlank { o.optString("payloadType", "") }
+                    else -> o.optString(key, "")
+                }
             }
             val twk = ConfigRepository.tweakFromFieldMap(fields)
             if (twk.id.isNotBlank()) {

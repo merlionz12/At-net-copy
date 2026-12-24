@@ -60,4 +60,68 @@ class ExampleRobolectricTest {
     assertEquals("bug.example.net", relayedStream.getJSONObject("tlsSettings").getString("serverName"))
     org.junit.Assert.assertFalse(relayedStream.getJSONObject("tlsSettings").has("minVersion"))
   }
+
+  @Test
+  fun `remoteConfigUpdater detects versions decodes payloads and parses aliases`() {
+    assertEquals(
+      "https://raw.githubusercontent.com/Jcacanog12/Config-Updater/refs/heads/main/version1",
+      com.example.data.repository.RemoteConfigUpdater.DEFAULT_UPDATER_URL,
+    )
+
+    org.junit.Assert.assertTrue(com.example.data.repository.RemoteConfigUpdater.isNewerVersion("6.21", "6.20"))
+    org.junit.Assert.assertTrue(com.example.data.repository.RemoteConfigUpdater.isNewerVersion("1.10", "1.9"))
+    org.junit.Assert.assertTrue(com.example.data.repository.RemoteConfigUpdater.isNewerVersion("v6.20.1", "6.20"))
+    org.junit.Assert.assertFalse(com.example.data.repository.RemoteConfigUpdater.isNewerVersion("6.20", "6.20"))
+    org.junit.Assert.assertFalse(com.example.data.repository.RemoteConfigUpdater.isNewerVersion("6.19", "6.20"))
+
+    val sampleJson = """
+      {
+        "version": "6.25",
+        "changelog": "Updated SSH and OVPN servers",
+        "configUrl": "https://raw.githubusercontent.com/Jcacanog12/Config-Updater/refs/heads/main/servers.json",
+        "servers": [
+          {
+            "id": "srv_remote_1",
+            "name": "SG Remote",
+            "protocol": "SSH",
+            "serverType": "Cloudfront",
+            "host": "sg.example.com",
+            "port": "443"
+          }
+        ],
+        "payloads": [
+          {
+            "id": "twk_remote_1",
+            "name": "CF Payload",
+            "payloadType": "Cloudfront",
+            "supportedProtocols": ["SSH"]
+          }
+        ]
+      }
+    """.trimIndent()
+
+    val manifest = org.json.JSONObject(sampleJson)
+    assertEquals("6.25", com.example.data.repository.RemoteConfigUpdater.extractVersion(manifest))
+    assertEquals("Updated SSH and OVPN servers", com.example.data.repository.RemoteConfigUpdater.extractNotes(manifest))
+    assertEquals(
+      "https://raw.githubusercontent.com/Jcacanog12/Config-Updater/refs/heads/main/servers.json",
+      com.example.data.repository.RemoteConfigUpdater.extractConfigUrl(manifest),
+    )
+
+    val plainDecoded = com.example.data.repository.RemoteConfigUpdater.decodePayload(sampleJson)
+    assertEquals(sampleJson.trim(), plainDecoded)
+
+    val encrypted = com.example.data.repository.EncryptedConfigLoader.encryptConfigJson(sampleJson)
+    val encryptedDecoded = com.example.data.repository.RemoteConfigUpdater.decodePayload(encrypted)
+    assertEquals(sampleJson.trim(), encryptedDecoded.trim())
+
+    val parsed = com.example.data.repository.EncryptedConfigLoader.parseConfigPayloadJson(encryptedDecoded)
+    assertEquals("6.25", parsed.configVersion)
+    assertEquals(1, parsed.servers.size)
+    assertEquals("srv_remote_1", parsed.servers[0].id)
+    assertEquals("Cloudfront", parsed.servers[0].serverType)
+    assertEquals(1, parsed.tweaks.size)
+    assertEquals("twk_remote_1", parsed.tweaks[0].id)
+    assertEquals("Cloudfront", parsed.tweaks[0].effectivePayloadType())
+  }
 }

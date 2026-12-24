@@ -60,6 +60,8 @@ data class VpnDashboardUiState(
     val serverLatenciesMs: Map<String, Long?> = emptyMap(),
     val isProbingLatencies: Boolean = false,
     val isUpdatingConfig: Boolean = false,
+    val updateStatusMessage: String = "",
+    val remoteUpdateNotes: String = "",
     val installedApps: List<InstalledAppItem> = emptyList(),
     val ipHunter: IpHunterSnapshot = IpHunterSnapshot(),
     val reachability: ReachabilityResult? = null,
@@ -75,10 +77,21 @@ data class VpnDashboardUiState(
     val compatibleProtocols: Set<ProtocolType>
         get() = selectedTweak?.compatibleProtocols() ?: ProtocolType.entries.toSet()
 
+    val requiredServerType: String?
+        get() = selectedTweak
+            ?.takeIf { it.requiresServerTypeMatch() }
+            ?.effectivePayloadType()
+
     val compatibleServers: List<ServerProfile>
         get() {
             val allowed = compatibleProtocols
-            return servers.filter { it.isAutoSelect || it.protocol in allowed }
+            val reqType = requiredServerType
+            return servers.filter { srv ->
+                srv.isAutoSelect || (
+                    srv.protocol in allowed &&
+                        (reqType == null || srv.matchesPayloadType(reqType))
+                    )
+            }
         }
 
     val selectedServer: ServerProfile?
@@ -91,6 +104,7 @@ data class VpnDashboardUiState(
 class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = ConfigRepository(application)
+    private val draftPrefs = com.example.data.repository.FormDraftPrefs(application)
     @Volatile
     private var activeServiceClass: Class<out AtNetVpnService>? = null
 
@@ -151,7 +165,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val prefs = repository.loadPreferences()
             val selectedTwk = tweaks.firstOrNull { it.id == prefs.selectedTweakId } ?: tweaks.firstOrNull()
             val compat = selectedTwk?.compatibleProtocols() ?: ProtocolType.entries.toSet()
-            val compatiblePool = servers.filter { it.isAutoSelect || it.protocol in compat }
+            val reqType = selectedTwk?.takeIf { it.requiresServerTypeMatch() }?.effectivePayloadType()
+            if (reqType != null) {
+                draftPrefs.saveActiveServerTypeFilter(reqType)
+            }
+            val compatiblePool = servers.filter { srv ->
+                srv.isAutoSelect || (srv.protocol in compat && (reqType == null || srv.matchesPayloadType(reqType)))
+            }
             val selectedSrv = compatiblePool.firstOrNull { it.id == prefs.selectedServerId }
                 ?: compatiblePool.firstOrNull()
             val syncedPrefs = if (selectedSrv != null && selectedSrv.id != prefs.selectedServerId) {
@@ -167,6 +187,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     servers = servers,
                     tweaks = tweaks,
                     preferences = syncedPrefs,
+                    remoteUpdateNotes = repository.getRemoteUpdateNotes(),
                 )
             }
             if (VpnRuntimeState.telemetry.value.remainingTimeMillis == null) {
@@ -177,6 +198,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
                 syncDisconnectedTelemetry(selectedSrv, selectedTwk)
             }
+            checkForServerUpdates(manual = false)
         }
     }
 
@@ -242,7 +264,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTweak(tweak: TweakProfile) {
         viewModelScope.launch {
             val compat = tweak.compatibleProtocols()
-            val pool = _uiState.value.servers.filter { it.isAutoSelect || it.protocol in compat }
+            val reqType = tweak.takeIf { it.requiresServerTypeMatch() }?.effectivePayloadType()
+            if (reqType != null) {
+                draftPrefs.saveActiveServerTypeFilter(reqType)
+            }
+            val pool = _uiState.value.servers.filter { srv ->
+                srv.isAutoSelect || (srv.protocol in compat && (reqType == null || srv.matchesPayloadType(reqType)))
+            }
             val currentSrv = pool.firstOrNull { it.id == _uiState.value.preferences.selectedServerId }
                 ?: pool.firstOrNull()
             val updated = _uiState.value.preferences.copy(
@@ -262,7 +290,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val isUpdate = _uiState.value.servers.any { it.id == server.id }
             val list = repository.upsertServer(server.copy(isCustom = true))
             val currentTweak = _uiState.value.selectedTweak
-            val isCompat = currentTweak == null || server.protocol in currentTweak.compatibleProtocols()
+            val reqType = currentTweak?.takeIf { it.requiresServerTypeMatch() }?.effectivePayloadType()
+            val isCompat = currentTweak == null || (
+                server.protocol in currentTweak.compatibleProtocols() &&
+                    (reqType == null || server.matchesPayloadType(reqType))
+                )
             val updatedPrefs = if (isCompat) {
                 _uiState.value.preferences.copy(selectedServerId = server.id)
             } else {
@@ -292,7 +324,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val list = repository.deleteServer(serverId)
             val compat = _uiState.value.compatibleProtocols
-            val compatPool = list.filter { it.isAutoSelect || it.protocol in compat }
+            val reqType = _uiState.value.requiredServerType
+            val compatPool = list.filter { srv ->
+                srv.isAutoSelect || (srv.protocol in compat && (reqType == null || srv.matchesPayloadType(reqType)))
+            }
             val fallbackId = if (_uiState.value.preferences.selectedServerId == serverId) {
                 compatPool.firstOrNull()?.id.orEmpty()
             } else {
@@ -313,7 +348,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val isUpdate = _uiState.value.tweaks.any { it.id == tweak.id }
             val list = repository.upsertTweak(tweak.copy(isCustom = true))
             val compat = tweak.compatibleProtocols()
-            val pool = _uiState.value.servers.filter { it.isAutoSelect || it.protocol in compat }
+            val reqType = tweak.takeIf { it.requiresServerTypeMatch() }?.effectivePayloadType()
+            if (reqType != null) {
+                draftPrefs.saveActiveServerTypeFilter(reqType)
+            }
+            val pool = _uiState.value.servers.filter { srv ->
+                srv.isAutoSelect || (srv.protocol in compat && (reqType == null || srv.matchesPayloadType(reqType)))
+            }
             val nextSrv = pool.firstOrNull { it.id == _uiState.value.preferences.selectedServerId }
                 ?: pool.firstOrNull()
             val prefs = _uiState.value.preferences.copy(
@@ -345,7 +386,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             }
             val nextTwk = list.firstOrNull { it.id == fallbackTweakId } ?: list.firstOrNull()
             val compat = nextTwk?.compatibleProtocols() ?: ProtocolType.entries.toSet()
-            val pool = _uiState.value.servers.filter { it.isAutoSelect || it.protocol in compat }
+            val reqType = nextTwk?.takeIf { it.requiresServerTypeMatch() }?.effectivePayloadType()
+            if (reqType != null) {
+                draftPrefs.saveActiveServerTypeFilter(reqType)
+            }
+            val pool = _uiState.value.servers.filter { srv ->
+                srv.isAutoSelect || (srv.protocol in compat && (reqType == null || srv.matchesPayloadType(reqType)))
+            }
             val nextSrv = pool.firstOrNull { it.id == _uiState.value.preferences.selectedServerId }
                 ?: pool.firstOrNull()
             val prefs = _uiState.value.preferences.copy(
@@ -383,7 +430,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 com.example.vpn.AdsTimerNotificationHelper.showTimerNotification(
                     context = getApplication(),
                     remainingMillis = added,
-                    isCountingDown = false,
+                    isCountingDown = status == ConnectionStatus.CONNECTED,
                 )
             } else {
                 com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(getApplication())
@@ -399,22 +446,99 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateConfigs() {
+        checkForServerUpdates(manual = true)
+    }
+
+    private fun checkForServerUpdates(manual: Boolean) {
+        if (_uiState.value.isUpdatingConfig) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isUpdatingConfig = true) }
-            val (servers, tweaks) = repository.resetBuiltInDefaultsPreserveCustom()
-            val prefs = repository.loadPreferences()
-            repository.savePreferences(prefs)
-            _uiState.update {
-                it.copy(
-                    servers = servers,
-                    tweaks = tweaks,
-                    preferences = prefs,
-                    isUpdatingConfig = false,
-                    bannerMessage = "Configs synced (v${prefs.configVersion}) • ${servers.size} servers, ${tweaks.size} tweaks",
-                )
+            if (manual) {
+                _uiState.update {
+                    it.copy(
+                        isUpdatingConfig = true,
+                        updateStatusMessage = "Checking GitHub for Server & Payload updates...",
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isUpdatingConfig = true) }
             }
-            VpnRuntimeState.log(LogLevel.INFO, "Configuration bundle synced (v${prefs.configVersion})")
-            refreshPublicIp()
+            val currentPrefs = repository.loadPreferences()
+            val result = com.example.data.repository.RemoteConfigUpdater.checkAndFetchUpdate(
+                currentVersion = currentPrefs.configVersion,
+                hasCachedRemoteConfig = repository.hasCachedRemoteConfig(),
+                forceCheckBundle = manual,
+            )
+            when (result) {
+                is com.example.data.repository.RemoteUpdateResult.Updated -> {
+                    val (servers, tweaks) = repository.saveRemoteConfigBundle(
+                        rawJson = result.rawJson,
+                        configVersion = result.newVersion,
+                        notes = result.notes,
+                    )
+                    val updatedPrefs = repository.loadPreferences()
+                    val selectedTwk = tweaks.firstOrNull { it.id == updatedPrefs.selectedTweakId } ?: tweaks.firstOrNull()
+                    val reqType = selectedTwk?.takeIf { it.requiresServerTypeMatch() }?.effectivePayloadType()
+                    if (reqType != null) {
+                        draftPrefs.saveActiveServerTypeFilter(reqType)
+                    }
+                    val compat = selectedTwk?.compatibleProtocols() ?: ProtocolType.entries.toSet()
+                    val pool = servers.filter { srv ->
+                        srv.isAutoSelect || (srv.protocol in compat && (reqType == null || srv.matchesPayloadType(reqType)))
+                    }
+                    val selectedSrv = pool.firstOrNull { it.id == updatedPrefs.selectedServerId } ?: pool.firstOrNull()
+                    val syncedPrefs = if (selectedSrv?.id.orEmpty() != updatedPrefs.selectedServerId) {
+                        updatedPrefs.copy(selectedServerId = selectedSrv?.id.orEmpty()).also {
+                            repository.savePreferences(it)
+                        }
+                    } else {
+                        updatedPrefs
+                    }
+                    val msg = "Updated to v${syncedPrefs.configVersion} • ${servers.size} servers, ${tweaks.size} payloads"
+                    _uiState.update {
+                        it.copy(
+                            servers = servers,
+                            tweaks = tweaks,
+                            preferences = syncedPrefs,
+                            isUpdatingConfig = false,
+                            remoteUpdateNotes = result.notes,
+                            updateStatusMessage = msg,
+                            bannerMessage = msg,
+                        )
+                    }
+                    if (VpnRuntimeState.telemetry.value.status == ConnectionStatus.DISCONNECTED) {
+                        syncDisconnectedTelemetry(selectedSrv, selectedTwk)
+                    }
+                    VpnRuntimeState.log(LogLevel.INFO, "Server & Payload updated: v${result.previousVersion} → v${syncedPrefs.configVersion}")
+                    if (manual) refreshPublicIp()
+                }
+                is com.example.data.repository.RemoteUpdateResult.UpToDate -> {
+                    val msg = "Already up to date (v${result.currentVersion})"
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingConfig = false,
+                            updateStatusMessage = msg,
+                            bannerMessage = if (manual) msg else it.bannerMessage,
+                        )
+                    }
+                    if (manual) {
+                        VpnRuntimeState.log(LogLevel.INFO, msg)
+                        refreshPublicIp()
+                    }
+                }
+                is com.example.data.repository.RemoteUpdateResult.Failed -> {
+                    val msg = "Update check failed: ${result.reason}"
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingConfig = false,
+                            updateStatusMessage = if (manual) msg else it.updateStatusMessage,
+                            bannerMessage = if (manual) msg else it.bannerMessage,
+                        )
+                    }
+                    if (manual) {
+                        VpnRuntimeState.log(LogLevel.WARN, msg)
+                    }
+                }
+            }
         }
     }
 
@@ -535,13 +659,28 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun showTimerNotificationOnConnect() {
+        val ctx = getApplication<Application>()
+        val remaining = telemetry.value.remainingTimeMillis ?: _uiState.value.preferences.remainingMillis
+        com.example.vpn.AdsTimerNotificationHelper.showTimerNotification(
+            context = ctx,
+            remainingMillis = remaining,
+            isCountingDown = false,
+        )
+    }
+
     fun dismissTimerNotification() {
         com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(getApplication())
     }
 
     fun startVpnService() {
         val ctx = getApplication<Application>()
-        com.example.vpn.AdsTimerNotificationHelper.cancelTimerNotification(ctx)
+        val remaining = telemetry.value.remainingTimeMillis ?: _uiState.value.preferences.remainingMillis
+        com.example.vpn.AdsTimerNotificationHelper.showTimerNotification(
+            context = ctx,
+            remainingMillis = remaining,
+            isCountingDown = false,
+        )
         val targetProtocol = resolveActiveProtocolForService()
         val serviceClass = AtNetVpnService.serviceClassFor(targetProtocol)
         activeServiceClass = serviceClass
